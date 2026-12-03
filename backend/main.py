@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Header
 import time
 import asyncio
 from fastapi.responses import FileResponse
@@ -188,10 +188,28 @@ async def ask_ai(req: AskRequest):
             raise HTTPException(status_code=500, detail=f"Yapay zeka yanıt veremedi. Son hata: {last_error}")
 
 # --- Pano (Clipboard) Endpoints ---
+# Her kullanıcı kendi "Aktarma Anahtarı" ile çalışır. Anahtar sunucuda sadece
+# SHA-256 özeti (oda) olarak tutulur; başka anahtarla kimse dosyanı göremez.
+import hashlib
+MAX_FILE_BYTES = 100 * 1024 * 1024  # 100 MB
+
+def _room(key: str) -> str:
+    key = (key or "").strip()
+    if len(key) < 6:
+        raise HTTPException(status_code=401, detail="Aktarma anahtarı en az 6 karakter olmalı")
+    return hashlib.sha256(("pano:" + key).encode("utf-8")).hexdigest()
+
+def _remaining(item) -> int:
+    return max(0, int(TTL_SECONDS - (time.time() - item["timestamp"])))
+
 @app.post("/api/clipboard/text")
-async def clipboard_receive_text(text: str = Form(...)):
+async def clipboard_receive_text(text: str = Form(...), key: str = Form(...)):
+    room = _room(key)
+    if len(text) > 200_000:
+        raise HTTPException(status_code=413, detail="Metin çok uzun")
     pano_db["texts"].insert(0, {
         "id": str(uuid.uuid4()),
+        "room": room,
         "content": text,
         "timestamp": time.time(),
         "time_str": time.strftime("%H:%M:%S")
@@ -199,31 +217,67 @@ async def clipboard_receive_text(text: str = Form(...)):
     return {"status": "success"}
 
 @app.post("/api/clipboard/file")
-async def clipboard_receive_file(file: UploadFile = File(...)):
+async def clipboard_receive_file(file: UploadFile = File(...), key: str = Form(...)):
+    room = _room(key)
     file_id = str(uuid.uuid4())
-    ext = file.filename.split('.')[-1] if '.' in file.filename else ''
-    safe_name = f"{file_id}.{ext}" if ext else file_id
-    filepath = os.path.join(PANO_DIR, safe_name)
-    
-    with open(filepath, "wb") as f:
-        f.write(await file.read())
-    
+    filepath = os.path.join(PANO_DIR, file_id)  # diskte orijinal ad/uzantı kullanılmaz
+
+    size = 0
+    try:
+        with open(filepath, "wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Dosya 100 MB sınırını aşıyor")
+                f.write(chunk)
+    except HTTPException:
+        delete_file(filepath)
+        raise
+
     pano_db["files"].insert(0, {
         "id": file_id,
-        "filename": file.filename,
+        "room": room,
+        "filename": os.path.basename(file.filename or "dosya"),
         "filepath": filepath,
+        "size": size,
         "timestamp": time.time(),
         "time_str": time.strftime("%H:%M:%S")
     })
-    return {"status": "success"}
+    return {"status": "success", "id": file_id}
 
 @app.get("/api/clipboard/data")
-async def clipboard_get_data():
-    return pano_db
+async def clipboard_get_data(x_pano_key: str = Header(...)):
+    room = _room(x_pano_key)
+    texts = [
+        {"id": t["id"], "content": t["content"], "time_str": t["time_str"], "remaining": _remaining(t)}
+        for t in pano_db["texts"] if t["room"] == room and _remaining(t) > 0
+    ]
+    files = [
+        {"id": f["id"], "filename": f["filename"], "size": f["size"], "time_str": f["time_str"], "remaining": _remaining(f)}
+        for f in pano_db["files"] if f["room"] == room and _remaining(f) > 0
+    ]
+    return {"texts": texts, "files": files, "ttl": TTL_SECONDS}
 
 @app.get("/api/clipboard/download/{file_id}")
-async def clipboard_download_file(file_id: str):
+async def clipboard_download_file(file_id: str, x_pano_key: str = Header(...)):
+    room = _room(x_pano_key)
     for f in pano_db["files"]:
-        if f["id"] == file_id and os.path.exists(f["filepath"]):
+        if f["id"] == file_id and f["room"] == room and _remaining(f) > 0 and os.path.exists(f["filepath"]):
             return FileResponse(path=f["filepath"], filename=f["filename"])
     raise HTTPException(status_code=404, detail="Dosya bulunamadı veya süresi doldu")
+
+@app.delete("/api/clipboard/{item_id}")
+async def clipboard_delete(item_id: str, x_pano_key: str = Header(...)):
+    room = _room(x_pano_key)
+    pano_db["texts"] = [t for t in pano_db["texts"] if not (t["id"] == item_id and t["room"] == room)]
+    kept = []
+    for f in pano_db["files"]:
+        if f["id"] == item_id and f["room"] == room:
+            delete_file(f["filepath"])
+        else:
+            kept.append(f)
+    pano_db["files"] = kept
+    return {"status": "success"}

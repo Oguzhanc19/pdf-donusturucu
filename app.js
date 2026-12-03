@@ -36,7 +36,8 @@ const TOOLS = {
     color: 'professional',
     tools: [
       { id: 'ai-email', name: 'Yapay Zeka E-posta Asistanı', icon: '🤖', desc: 'Özensiz metinleri profesyonel e-postalara dönüştürür' },
-      { id: 'ai-chat', name: 'Yapay Zekaya Sor', icon: '💬', desc: 'İstediğiniz soruyu sorun, yapay zeka anında cevaplasın' }
+      { id: 'ai-chat', name: 'Yapay Zekaya Sor', icon: '💬', desc: 'İstediğiniz soruyu sorun, yapay zeka anında cevaplasın' },
+      { id: 'pano-aktar', name: 'Cihazlar Arası Aktar', icon: '📲', desc: 'Telefondan bilgisayara dosya/metin gönder — 10 dk sonra silinir', quick: true }
     ]
   },
 
@@ -372,6 +373,8 @@ function renderTool(toolId) {
   const workspace = $('toolWorkspace');
 
   const renderers = {
+    // Cihazlar arası aktarım
+    'pano-aktar': renderPanoAktar,
     // PDF Tools
     'word-to-pdf': renderFileConverter,
     'img-to-pdf': renderImgToPdf,
@@ -3980,3 +3983,272 @@ if ('serviceWorker' in navigator) {
 }
 
 
+
+
+// ═══════════════════════════════════════════════════════════
+// CİHAZLAR ARASI AKTAR (Pano) — telefondan PC'ye geçici aktarım
+// Sunucu dosyaları 10 dakika sonra siler. Aynı "Aktarma Anahtarı"nı
+// giren cihazlar aynı kutuyu görür; anahtar sunucuda saklanmaz (hash).
+// ═══════════════════════════════════════════════════════════
+
+const PANO_API = 'https://yt-sunucu.onrender.com/api/clipboard';
+let panoTimer = null;
+let panoTick = null;
+
+function panoFmtSize(b) {
+  if (!b && b !== 0) return '';
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function panoFmtTime(sec) {
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function panoEsc(t) {
+  return String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function renderPanoAktar(workspace) {
+  clearInterval(panoTimer); clearInterval(panoTick);
+  const savedKey = localStorage.getItem('panoKey') || '';
+
+  workspace.innerHTML = `
+    <div class="info-card" style="background: linear-gradient(135deg, #6366f122, #0ea5e922); border-color: #6366f1;">
+      <span class="info-icon">📲</span>
+      <p>Telefondan dosya veya metin yükle, bilgisayarda aynı anahtarla aç ve indir. Her şey <strong>10 dakika</strong> sonra sunucudan otomatik silinir.</p>
+    </div>
+
+    <div class="tool-input-group">
+      <label class="tool-label">🔑 Aktarma Anahtarı <span style="color:#94a3b8;font-weight:normal;">(iki cihazda da aynı olmalı)</span></label>
+      <div style="display:flex; gap:0.5rem;">
+        <input type="password" class="tool-input" id="panoKey" placeholder="En az 6 karakter, sadece sen bil" value="${panoEsc(savedKey)}" autocomplete="off" style="flex:1;">
+        <button class="tool-btn" id="panoKeyShow" style="flex:0 0 auto; width:auto; padding:0 0.9rem;">👁</button>
+      </div>
+      <div style="display:flex; gap:0.5rem; margin-top:0.5rem;">
+        <button class="tool-btn" id="panoKeyGen" style="flex:1;">🎲 Rastgele üret</button>
+        <button class="tool-btn tool-btn-primary" id="panoKeySave" style="flex:1;">💾 Kaydet</button>
+      </div>
+    </div>
+
+    <div class="tool-input-group" style="margin-top:1rem;">
+      <label class="tool-label">⬆️ Dosya Gönder</label>
+      <div class="upload-area" id="panoUploadArea">
+        <input type="file" id="panoFileInput" multiple>
+        <div class="upload-area-content">
+          <div class="upload-icon">📤</div>
+          <div class="upload-title">Dosya seç veya sürükle</div>
+          <div class="upload-subtitle">Her dosya en fazla 100 MB</div>
+        </div>
+      </div>
+      <div id="panoProgress" style="display:none; margin-top:0.5rem;">
+        <div style="height:8px; background:#1e293b; border-radius:4px; overflow:hidden;">
+          <div id="panoProgressBar" style="height:100%; width:0%; background:linear-gradient(90deg,#6366f1,#0ea5e9); transition:width .2s;"></div>
+        </div>
+        <div id="panoProgressText" style="font-size:0.85rem; color:#94a3b8; margin-top:0.25rem;"></div>
+      </div>
+    </div>
+
+    <div class="tool-input-group">
+      <label class="tool-label">📝 Metin / Link Gönder</label>
+      <textarea class="tool-input" id="panoText" rows="3" placeholder="Bir link, not veya kopyaladığın bir metin..."></textarea>
+      <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="panoSendText">Gönder</button></div>
+    </div>
+
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:1.5rem;">
+      <label class="tool-label" style="margin:0;">📥 Gelen Kutusu</label>
+      <button class="tool-btn" id="panoRefresh" style="padding:0.4rem 0.8rem; flex:0 0 auto; width:auto;">🔄 Yenile</button>
+    </div>
+    <div id="panoStatus" style="font-size:0.85rem; color:#94a3b8; margin:0.25rem 0 0.75rem;"></div>
+    <div id="panoList"></div>
+  `;
+
+  const getKey = () => $('panoKey').value.trim();
+  let items = { texts: [], files: [] };
+
+  $('panoKeyShow').addEventListener('click', () => {
+    const i = $('panoKey'); i.type = i.type === 'password' ? 'text' : 'password';
+  });
+  $('panoKeyGen').addEventListener('click', () => {
+    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+    const arr = crypto.getRandomValues(new Uint32Array(12));
+    const k = Array.from(arr, n => chars[n % chars.length]).join('').replace(/(.{4})(?!$)/g, '$1-');
+    $('panoKey').value = k; $('panoKey').type = 'text';
+    showToast('Anahtarı diğer cihazda da aynen gir');
+  });
+  $('panoKeySave').addEventListener('click', () => {
+    if (getKey().length < 6) return showToast('Anahtar en az 6 karakter olmalı', true);
+    localStorage.setItem('panoKey', getKey());
+    showToast('✅ Anahtar bu cihaza kaydedildi');
+    load();
+  });
+
+  function needKey() {
+    if (getKey().length < 6) { showToast('Önce Aktarma Anahtarı gir (en az 6 karakter)', true); return false; }
+    localStorage.setItem('panoKey', getKey());
+    return true;
+  }
+
+  // ── Yükleme (ilerleme çubuklu) ──
+  const area = $('panoUploadArea'), input = $('panoFileInput');
+  area.addEventListener('click', () => input.click());
+  area.addEventListener('dragover', e => { e.preventDefault(); area.classList.add('dragover'); });
+  area.addEventListener('dragleave', () => area.classList.remove('dragover'));
+  area.addEventListener('drop', e => { e.preventDefault(); area.classList.remove('dragover'); uploadAll(Array.from(e.dataTransfer.files)); });
+  input.addEventListener('change', () => { uploadAll(Array.from(input.files)); input.value = ''; });
+
+  async function uploadAll(files) {
+    if (!files.length || !needKey()) return;
+    $('panoProgress').style.display = 'block';
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f.size > 100 * 1024 * 1024) { showToast(`${f.name} 100 MB'tan büyük`, true); continue; }
+      try {
+        await uploadOne(f, (p) => {
+          $('panoProgressBar').style.width = p + '%';
+          $('panoProgressText').textContent = `(${i + 1}/${files.length}) ${f.name} — %${p}`;
+        });
+      } catch (err) {
+        showToast('❌ ' + err.message, true);
+      }
+    }
+    $('panoProgressText').textContent = '✅ Yükleme tamamlandı';
+    setTimeout(() => { $('panoProgress') && ($('panoProgress').style.display = 'none'); }, 2000);
+    showToast('✅ Gönderildi — 10 dk içinde indir');
+    load();
+  }
+
+  function uploadOne(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append('key', getKey());
+      fd.append('file', file, file.name);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', PANO_API + '/file');
+      xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) return resolve();
+        let msg = 'Yükleme başarısız (' + xhr.status + ')';
+        try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (_) {}
+        reject(new Error(msg));
+      };
+      xhr.onerror = () => reject(new Error('Sunucuya ulaşılamadı (uyanıyor olabilir, 30 sn sonra tekrar dene)'));
+      xhr.send(fd);
+    });
+  }
+
+  // ── Metin gönder ──
+  $('panoSendText').addEventListener('click', async () => {
+    const text = $('panoText').value;
+    if (!text.trim() || !needKey()) return;
+    const btn = $('panoSendText'); btn.disabled = true; btn.textContent = '⏳';
+    try {
+      const fd = new FormData(); fd.append('key', getKey()); fd.append('text', text);
+      const r = await fetch(PANO_API + '/text', { method: 'POST', body: fd });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'Gönderilemedi');
+      $('panoText').value = '';
+      showToast('✅ Metin gönderildi');
+      load();
+    } catch (e) { showToast('❌ ' + e.message, true); }
+    btn.disabled = false; btn.textContent = 'Gönder';
+  });
+
+  // ── Listeleme ──
+  async function load(silent) {
+    if (getKey().length < 6) {
+      $('panoStatus').textContent = 'Gelen kutusunu görmek için anahtarını gir.';
+      $('panoList').innerHTML = '';
+      return;
+    }
+    if (!silent) $('panoStatus').textContent = '⏳ Yükleniyor... (sunucu uykudaysa ilk açılış ~30-50 sn sürebilir)';
+    try {
+      const r = await fetch(PANO_API + '/data', { headers: { 'X-Pano-Key': getKey() } });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'Alınamadı');
+      const data = await r.json();
+      const now = Date.now();
+      data.texts.forEach(t => t.expires = now + t.remaining * 1000);
+      data.files.forEach(f => f.expires = now + f.remaining * 1000);
+      items = data;
+      $('panoStatus').textContent = `Son kontrol: ${new Date().toLocaleTimeString('tr-TR')} · otomatik yenileniyor`;
+      draw();
+    } catch (e) {
+      $('panoStatus').textContent = '⚠️ ' + e.message;
+    }
+  }
+
+  function draw() {
+    const list = $('panoList'); if (!list) return;
+    const now = Date.now();
+    const files = items.files.filter(f => f.expires > now);
+    const texts = items.texts.filter(t => t.expires > now);
+    if (!files.length && !texts.length) {
+      list.innerHTML = `<div style="text-align:center; color:#94a3b8; padding:1.25rem; border:1px dashed #334155; border-radius:8px;">Kutu boş</div>`;
+      return;
+    }
+    const row = (inner, id, expires) => `
+      <div style="display:flex; align-items:center; gap:0.6rem; padding:0.7rem; background:#1e293b; border:1px solid #334155; border-radius:10px; margin-bottom:0.5rem;">
+        ${inner}
+        <span class="pano-left" data-exp="${expires}" style="font-variant-numeric:tabular-nums; font-size:0.8rem; color:#fbbf24; min-width:2.6rem; text-align:right;">${panoFmtTime(Math.max(0, Math.round((expires - now) / 1000)))}</span>
+        <button class="pano-del" data-id="${id}" title="Sil" style="background:none; border:none; cursor:pointer; font-size:1rem;">🗑</button>
+      </div>`;
+    list.innerHTML =
+      files.map(f => row(`
+        <span style="font-size:1.4rem;">📄</span>
+        <div style="flex:1; min-width:0;">
+          <div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#f8fafc;">${panoEsc(f.filename)}</div>
+          <div style="font-size:0.8rem; color:#94a3b8;">${panoFmtSize(f.size)} · ${f.time_str}</div>
+        </div>
+        <button class="tool-btn tool-btn-primary pano-dl" data-id="${f.id}" data-name="${panoEsc(f.filename)}" style="padding:0.4rem 0.8rem; flex:0 0 auto; width:auto;">⬇️ İndir</button>`, f.id, f.expires)).join('') +
+      texts.map(t => row(`
+        <span style="font-size:1.4rem;">📝</span>
+        <div style="flex:1; min-width:0;">
+          <div style="white-space:pre-wrap; word-break:break-word; color:#f8fafc; max-height:6rem; overflow:auto;">${panoEsc(t.content)}</div>
+          <div style="font-size:0.8rem; color:#94a3b8;">${t.time_str}</div>
+        </div>
+        <button class="tool-btn pano-copy" data-id="${t.id}" style="padding:0.4rem 0.8rem; flex:0 0 auto; width:auto;">📋</button>`, t.id, t.expires)).join('');
+
+    list.querySelectorAll('.pano-dl').forEach(b => b.addEventListener('click', () => download(b.dataset.id, b.dataset.name, b)));
+    list.querySelectorAll('.pano-copy').forEach(b => b.addEventListener('click', () => {
+      const t = items.texts.find(x => x.id === b.dataset.id);
+      if (t) { navigator.clipboard.writeText(t.content); showToast('✅ Panoya kopyalandı'); }
+    }));
+    list.querySelectorAll('.pano-del').forEach(b => b.addEventListener('click', async () => {
+      await fetch(PANO_API + '/' + b.dataset.id, { method: 'DELETE', headers: { 'X-Pano-Key': getKey() } }).catch(() => {});
+      showToast('🗑 Silindi'); load(true);
+    }));
+  }
+
+  async function download(id, name, btn) {
+    const old = btn.textContent; btn.disabled = true; btn.textContent = '⏳';
+    try {
+      const r = await fetch(PANO_API + '/download/' + id, { headers: { 'X-Pano-Key': getKey() } });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'İndirilemedi');
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e) { showToast('❌ ' + e.message, true); }
+    btn.disabled = false; btn.textContent = old;
+  }
+
+  $('panoRefresh').addEventListener('click', () => load());
+
+  // Geri sayım her saniye, sunucu kontrolü her 8 sn (sadece bu ekran açıkken)
+  panoTick = setInterval(() => {
+    if (!document.getElementById('panoList')) { clearInterval(panoTick); clearInterval(panoTimer); return; }
+    const now = Date.now();
+    let expired = false;
+    document.querySelectorAll('.pano-left').forEach(el => {
+      const left = Math.round((+el.dataset.exp - now) / 1000);
+      if (left <= 0) expired = true;
+      el.textContent = panoFmtTime(Math.max(0, left));
+    });
+    if (expired) draw();
+  }, 1000);
+  panoTimer = setInterval(() => { if (!document.hidden) load(true); }, 8000);
+
+  load();
+}
