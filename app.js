@@ -4040,7 +4040,7 @@ function renderPanoAktar(workspace) {
         <div class="upload-area-content">
           <div class="upload-icon">📤</div>
           <div class="upload-title">Dosya seç veya sürükle</div>
-          <div class="upload-subtitle">Her dosya en fazla 100 MB</div>
+          <div class="upload-subtitle">Her dosya en fazla 1 GB</div>
         </div>
       </div>
       <div id="panoProgress" style="display:none; margin-top:0.5rem;">
@@ -4104,7 +4104,7 @@ function renderPanoAktar(workspace) {
     $('panoProgress').style.display = 'block';
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      if (f.size > 100 * 1024 * 1024) { showToast(`${f.name} 100 MB'tan büyük`, true); continue; }
+      if (f.size > 1024 * 1024 * 1024) { showToast(`${f.name} 1 GB'tan büyük`, true); continue; }
       try {
         await uploadOne(f, (p) => {
           $('panoProgressBar').style.width = p + '%';
@@ -4223,16 +4223,19 @@ function renderPanoAktar(workspace) {
   async function download(id, name, btn) {
     const old = btn.textContent; btn.disabled = true; btn.textContent = '⏳';
     try {
-      const r = await fetch(PANO_API + '/download/' + id, { headers: { 'X-Pano-Key': getKey() } });
+      // Kısa ömürlü link al, tarayıcı dosyayı doğrudan indirsin (1 GB'lık dosya belleğe alınmaz)
+      const r = await fetch(PANO_API + '/link/' + id, { method: 'POST', headers: { 'X-Pano-Key': getKey() } });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'İndirilemedi');
-      const blob = await r.blob();
-      const url = URL.createObjectURL(blob);
+      const { url } = await r.json();
       const a = document.createElement('a');
-      a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      a.href = PANO_API.replace('/api/clipboard', '') + url;
+      a.download = name; a.rel = 'noopener';
+      document.body.appendChild(a); a.click(); a.remove();
+      showToast('⬇️ İndirme başladı');
     } catch (e) { showToast('❌ ' + e.message, true); }
     btn.disabled = false; btn.textContent = old;
   }
+
 
   $('panoRefresh').addEventListener('click', () => load());
 

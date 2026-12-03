@@ -191,7 +191,14 @@ async def ask_ai(req: AskRequest):
 # Her kullanıcı kendi "Aktarma Anahtarı" ile çalışır. Anahtar sunucuda sadece
 # SHA-256 özeti (oda) olarak tutulur; başka anahtarla kimse dosyanı göremez.
 import hashlib
-MAX_FILE_BYTES = 100 * 1024 * 1024  # 100 MB
+import secrets, shutil
+MAX_FILE_BYTES = 1024 * 1024 * 1024        # dosya başına 1 GB
+MAX_TOTAL_BYTES = 3 * 1024 * 1024 * 1024   # sunucuda aynı anda en fazla 3 GB
+MIN_FREE_DISK = 300 * 1024 * 1024          # diskte en az 300 MB boş kalsın
+download_tokens = {}  # token -> (file_id, son_gecerlilik)
+
+def _stored_bytes() -> int:
+    return sum(f.get("size", 0) for f in pano_db["files"])
 
 def _room(key: str) -> str:
     key = (key or "").strip()
@@ -231,7 +238,10 @@ async def clipboard_receive_file(file: UploadFile = File(...), key: str = Form(.
                     break
                 size += len(chunk)
                 if size > MAX_FILE_BYTES:
-                    raise HTTPException(status_code=413, detail="Dosya 100 MB sınırını aşıyor")
+                    raise HTTPException(status_code=413, detail="Dosya 1 GB sınırını aşıyor")
+                if size % (64 * 1024 * 1024) < len(chunk):  # ~64 MB'da bir yer kontrolü
+                    if _stored_bytes() + size > MAX_TOTAL_BYTES or shutil.disk_usage(PANO_DIR).free < MIN_FREE_DISK:
+                        raise HTTPException(status_code=507, detail="Sunucuda yer kalmadı, eski dosyaların süresi dolunca tekrar dene")
                 f.write(chunk)
     except HTTPException:
         delete_file(filepath)
@@ -268,6 +278,30 @@ async def clipboard_download_file(file_id: str, x_pano_key: str = Header(...)):
         if f["id"] == file_id and f["room"] == room and _remaining(f) > 0 and os.path.exists(f["filepath"]):
             return FileResponse(path=f["filepath"], filename=f["filename"])
     raise HTTPException(status_code=404, detail="Dosya bulunamadı veya süresi doldu")
+
+# Büyük dosyalar tarayıcı belleğine alınmadan doğrudan indirilsin diye
+# 2 dakika geçerli, anahtarı URL'ye koymayan indirme linki üretir.
+@app.post("/api/clipboard/link/{file_id}")
+async def clipboard_download_link(file_id: str, x_pano_key: str = Header(...)):
+    room = _room(x_pano_key)
+    now = time.time()
+    for t in [t for t, (_, exp) in download_tokens.items() if exp < now]:
+        download_tokens.pop(t, None)
+    for f in pano_db["files"]:
+        if f["id"] == file_id and f["room"] == room and _remaining(f) > 0:
+            token = secrets.token_urlsafe(24)
+            download_tokens[token] = (file_id, now + 120)
+            return {"url": f"/api/clipboard/get/{token}"}
+    raise HTTPException(status_code=404, detail="Dosya bulunamadı veya süresi doldu")
+
+@app.get("/api/clipboard/get/{token}")
+async def clipboard_get_by_token(token: str):
+    entry = download_tokens.get(token)
+    if entry and entry[1] > time.time():
+        for f in pano_db["files"]:
+            if f["id"] == entry[0] and _remaining(f) > 0 and os.path.exists(f["filepath"]):
+                return FileResponse(path=f["filepath"], filename=f["filename"])
+    raise HTTPException(status_code=404, detail="Link geçersiz veya süresi doldu")
 
 @app.delete("/api/clipboard/{item_id}")
 async def clipboard_delete(item_id: str, x_pano_key: str = Header(...)):
