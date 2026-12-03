@@ -3991,7 +3991,7 @@ if ('serviceWorker' in navigator) {
 // giren cihazlar aynı kutuyu görür; anahtar sunucuda saklanmaz (hash).
 // ═══════════════════════════════════════════════════════════
 
-const PANO_API = 'https://yt-sunucu.onrender.com/api/clipboard';
+const PANO_API = 'https://pano-aktar.onrender.com/api/clipboard'; // Frankfurt sunucusu
 let panoTimer = null;
 let panoTick = null;
 
