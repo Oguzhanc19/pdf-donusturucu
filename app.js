@@ -4106,9 +4106,9 @@ function renderPanoAktar(workspace) {
       const f = files[i];
       if (f.size > 1024 * 1024 * 1024) { showToast(`${f.name} 1 GB'tan büyük`, true); continue; }
       try {
-        await uploadOne(f, (p) => {
+        await uploadOne(f, (p, speed) => {
           $('panoProgressBar').style.width = p + '%';
-          $('panoProgressText').textContent = `(${i + 1}/${files.length}) ${f.name} — %${p}`;
+          $('panoProgressText').textContent = `(${i + 1}/${files.length}) ${f.name} — %${p}${speed || ''}`;
         });
       } catch (err) {
         showToast('❌ ' + err.message, true);
@@ -4121,13 +4121,20 @@ function renderPanoAktar(workspace) {
   }
 
   function uploadOne(file, onProgress) {
+    // Ham gövde ile PUT: sunucu form ayrıştırmadan doğrudan diske yazar (çok daha hızlı)
     return new Promise((resolve, reject) => {
-      const fd = new FormData();
-      fd.append('key', getKey());
-      fd.append('file', file, file.name);
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', PANO_API + '/file');
-      xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+      xhr.open('PUT', PANO_API + '/upload');
+      xhr.setRequestHeader('X-Pano-Key', getKey());
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      const t0 = Date.now();
+      xhr.upload.onprogress = e => {
+        if (!e.lengthComputable) return;
+        const sec = (Date.now() - t0) / 1000;
+        const speed = sec > 0.5 ? ` · ${(e.loaded / 1024 / 1024 / sec).toFixed(1)} MB/sn` : '';
+        onProgress(Math.round(e.loaded / e.total * 100), speed);
+      };
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) return resolve();
         let msg = 'Yükleme başarısız (' + xhr.status + ')';
@@ -4135,9 +4142,10 @@ function renderPanoAktar(workspace) {
         reject(new Error(msg));
       };
       xhr.onerror = () => reject(new Error('Sunucuya ulaşılamadı (uyanıyor olabilir, 30 sn sonra tekrar dene)'));
-      xhr.send(fd);
+      xhr.send(file);
     });
   }
+
 
   // ── Metin gönder ──
   $('panoSendText').addEventListener('click', async () => {

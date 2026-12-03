@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Header
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Header, Request
 import time
 import asyncio
 from fastapi.responses import FileResponse
@@ -222,6 +222,46 @@ async def clipboard_receive_text(text: str = Form(...), key: str = Form(...)):
         "time_str": time.strftime("%H:%M:%S")
     })
     return {"status": "success"}
+
+# Hızlı yükleme: dosya form (multipart) ayrıştırması olmadan, ham gövde olarak
+# doğrudan diske akar. Render'ın düşük CPU'lu ücretsiz sunucusunda çok daha hızlı.
+@app.put("/api/clipboard/upload")
+async def clipboard_upload_raw(request: Request, x_pano_key: str = Header(...), x_file_name: str = Header("dosya")):
+    from urllib.parse import unquote
+    room = _room(x_pano_key)
+    declared = int(request.headers.get("content-length") or 0)
+    if declared > MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="Dosya 1 GB sınırını aşıyor")
+    if declared and (_stored_bytes() + declared > MAX_TOTAL_BYTES or shutil.disk_usage(PANO_DIR).free < declared + MIN_FREE_DISK):
+        raise HTTPException(status_code=507, detail="Sunucuda yer kalmadı, eski dosyaların süresi dolunca tekrar dene")
+
+    file_id = str(uuid.uuid4())
+    filepath = os.path.join(PANO_DIR, file_id)
+    size = 0
+    try:
+        with open(filepath, "wb", buffering=4 * 1024 * 1024) as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Dosya 1 GB sınırını aşıyor")
+                f.write(chunk)
+    except BaseException:
+        delete_file(filepath)
+        raise
+    if size == 0:
+        delete_file(filepath)
+        raise HTTPException(status_code=400, detail="Boş dosya")
+
+    pano_db["files"].insert(0, {
+        "id": file_id,
+        "room": room,
+        "filename": os.path.basename(unquote(x_file_name)) or "dosya",
+        "filepath": filepath,
+        "size": size,
+        "timestamp": time.time(),
+        "time_str": time.strftime("%H:%M:%S")
+    })
+    return {"status": "success", "id": file_id}
 
 @app.post("/api/clipboard/file")
 async def clipboard_receive_file(file: UploadFile = File(...), key: str = Form(...)):

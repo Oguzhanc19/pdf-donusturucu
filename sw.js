@@ -1,4 +1,4 @@
-const CACHE_NAME = 'basitlestirici-v17';
+const CACHE_NAME = 'basitlestirici-v18';
 const ASSETS = [
   './',
   './index.html',
