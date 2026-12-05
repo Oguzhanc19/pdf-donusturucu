@@ -6,8 +6,10 @@ from fastapi.middleware.cors import CORSMiddleware
 import yt_dlp
 import os
 import uuid
+import secrets
 import json
 import urllib.request
+import urllib.error
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -64,134 +66,199 @@ def delete_file(filepath: str):
 def home():
     return {"status": "success", "message": "YouTube Downloader API çalışıyor!"}
 
+# ─────────────────────────────────────────────────────────────
+# URL'den video / ses indirme (yt-dlp + ffmpeg)
+# İndirme ayrı bir iş parçacığında yapılır: sunucu bu sırada diğer isteklere
+# (pano aktarımı, yapay zeka) cevap vermeye devam eder.
+# ─────────────────────────────────────────────────────────────
+MEDIA_DIR = os.path.join("/tmp" if os.name != "nt" else os.environ.get("TEMP", "."), "media_files")
+os.makedirs(MEDIA_DIR, exist_ok=True)
+media_tokens = {}  # token -> {"path", "filename", "expires"}
+media_semaphore = asyncio.Semaphore(2)
+
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG = None
+
+def _media_cleanup():
+    now = time.time()
+    for tok in [t for t, v in media_tokens.items() if v["expires"] < now]:
+        delete_file(media_tokens.pop(tok)["path"])
+
+def _friendly_ytdlp_error(msg: str) -> str:
+    m = msg.lower()
+    if "unsupported url" in m: return "Bu site veya bağlantı desteklenmiyor."
+    if "sign in to confirm" in m or "not a bot" in m: return "YouTube bu sunucuyu bot olarak engelledi. YouTube dışındaki siteler çalışır; YouTube için başka bir yöntem deneyin."
+    if "private" in m: return "Bu video gizli; indirilemez."
+    if "login" in m or "log in" in m or "cookies" in m: return "Bu içerik giriş yapmayı gerektiriyor; herkese açık olmayan videolar indirilemez."
+    if "unavailable" in m or "404" in m or "not found" in m: return "Video bulunamadı veya kaldırılmış."
+    if "max_filesize" in m or "larger than max" in m: return "Video çok büyük (en fazla 1 GB)."
+    if "geo" in m and "block" in m: return "Bu video sunucunun bulunduğu ülkede engelli."
+    if "timed out" in m or "timeout" in m: return "Siteye bağlanırken zaman aşımı oldu, tekrar deneyin."
+    return "İndirilemedi: " + msg.replace("ERROR: ", "")[:200]
+
+def _ytdlp_download(url: str, audio: bool, quality: str, fmt: str) -> dict:
+    file_id = str(uuid.uuid4())
+    opts = {
+        "outtmpl": os.path.join(MEDIA_DIR, f"{file_id}.%(ext)s"),
+        "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+        "max_filesize": 1024 * 1024 * 1024, "socket_timeout": 30, "retries": 3,
+        "restrictfilenames": False,
+    }
+    if FFMPEG:
+        opts["ffmpeg_location"] = FFMPEG
+    if audio:
+        opts["format"] = "ba[ext=m4a]/ba/b"
+        if FFMPEG:
+            opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3" if fmt == "mp3" else "m4a", "preferredquality": "192"}]
+    else:
+        h = int(quality) if str(quality).isdigit() else 720
+        if FFMPEG:
+            opts["format"] = (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
+                              f"b[height<={h}][ext=mp4]/b[height<={h}]/bv*+ba/b")
+            opts["merge_output_format"] = "mp4"
+        else:
+            opts["format"] = f"b[height<={h}][ext=mp4]/b[height<={h}]/b"
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    files = [f for f in os.listdir(MEDIA_DIR) if f.startswith(file_id)]
+    if not files:
+        raise RuntimeError("Dosya oluşturulamadı")
+    path = os.path.join(MEDIA_DIR, max(files, key=lambda f: os.path.getsize(os.path.join(MEDIA_DIR, f))))
+    ext = path.rsplit(".", 1)[-1]
+    title = info.get("title") or "video"
+    safe = "".join(c for c in title if c.isalnum() or c in " -_()").strip()[:80] or "video"
+    return {"path": path, "filename": f"{safe}.{ext}", "title": title, "size": os.path.getsize(path)}
+
+@app.post("/api/media/prepare")
+async def media_prepare(url: str, audio: str = "0", quality: str = "720"):
+    if not url.lower().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Geçerli bir bağlantı girin (https:// ile başlamalı).")
+    _media_cleanup()
+    is_audio = audio in ("1", "true", "True")
+    fmt = quality if is_audio else "mp4"
+    async with media_semaphore:
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(_ytdlp_download, url, is_audio, quality, fmt), timeout=900)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="İndirme 15 dakikadan uzun sürdü ve iptal edildi.")
+        except yt_dlp.utils.DownloadError as e:
+            raise HTTPException(status_code=400, detail=_friendly_ytdlp_error(str(e)))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=_friendly_ytdlp_error(str(e)))
+    token = secrets.token_urlsafe(24)
+    media_tokens[token] = {"path": res["path"], "filename": res["filename"], "expires": time.time() + 600}
+    return {"status": "success", "url": f"/api/media/file/{token}", "filename": res["filename"], "title": res["title"], "size": res["size"]}
+
+@app.get("/api/media/file/{token}")
+async def media_file(token: str):
+    _media_cleanup()
+    item = media_tokens.get(token)
+    if not item or not os.path.exists(item["path"]):
+        raise HTTPException(status_code=404, detail="Bağlantının süresi doldu, tekrar indirin.")
+    return FileResponse(path=item["path"], filename=item["filename"], media_type="application/octet-stream")
+
+# Eski istemciler için (önbellekteki eski uygulama sürümü) geriye dönük uyumluluk
 @app.get("/api/download")
-async def download_media(url: str, background_tasks: BackgroundTasks, isAudioOnly: str = "false"):
-    try:
-        # Benzersiz bir dosya adı oluştur (aynı anda indirme yapıldığında karışmaması için)
-        file_id = str(uuid.uuid4())
-        
-        # Render.com veya diğer sistemler için geçici dizin kullanımı
-        temp_dir = "/tmp" if os.name != "nt" else os.environ.get("TEMP", ".")
-        out_tmpl = os.path.join(temp_dir, f"{file_id}.%(ext)s")
-        
-        ydl_opts = {
-            'outtmpl': out_tmpl,
-            'quiet': True,
-            'no_warnings': True,
-            'format': 'best', # Varsayılan video formatı
-            'extractor_args': {
-                'youtube': ['player_client=android,web']
-            }
-        }
-        
-        if isAudioOnly.lower() == "true":
-            # Sadece ses indir
-            ydl_opts['format'] = 'm4a/bestaudio/best'
-            
-        # Dosyayı sunucuya indir
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            ext = info.get('ext', 'mp4') if isAudioOnly.lower() != "true" else info.get('ext', 'm4a')
-            
-            final_file = os.path.join(temp_dir, f"{file_id}.{ext}")
-            safe_title = "".join(c for c in info.get('title', 'video') if c.isalnum() or c in " -_").strip()
-            filename_for_user = f"{safe_title}.{ext}"
+async def download_media(url: str, isAudioOnly: str = "false"):
+    data = await media_prepare(url, "1" if isAudioOnly.lower() == "true" else "0", "m4a" if isAudioOnly.lower() == "true" else "720")
+    item = media_tokens[data["url"].rsplit("/", 1)[-1]]
+    return FileResponse(path=item["path"], filename=item["filename"], media_type="application/octet-stream")
 
-            # İşlem bittiğinde arka planda dosyayı sunucudan silmesi için görev ekle
-            background_tasks.add_task(delete_file, final_file)
-            
-            # Dosyayı kullanıcıya (tarayıcıya) gönder
-            return FileResponse(
-                path=final_file,
-                media_type="application/octet-stream",
-                filename=filename_for_user
-            )
-
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+# ─────────────────────────────────────────────────────────────
+# Yapay zeka (Google Gemini) — anahtar sunucu ortam değişkeninde
+# ─────────────────────────────────────────────────────────────
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+_working_model = {"name": None}
 
 class EmailRequest(BaseModel):
     draftText: str
     tone: str
 
-# Kullanıcının gizli API anahtarı (Güvenli Sunucu Tarafı)
-import os
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
-@app.post("/api/ai/email")
-async def improve_email(req: EmailRequest):
-    prompt = f"""Sen uzman bir metin yazarısın ve kurumsal iletişim danışmanısın. Kullanıcı sana aceleyle, özensiz veya günlük dille yazılmış bir metin/fikir verecek. Senin görevin bu fikri alıp, **{req.tone}** tonunda mükemmel bir şekilde yeniden yazmak. 
-E-posta veya mesaj formatında hazırla. Başka hiçbir açıklama, yorum veya "İşte metniniz" gibi giriş cümleleri yazma. Sadece doğrudan kullanılabilir, profesyonel son metni ver.
-
-Kullanıcının metni:
-"{req.draftText}" """
-
-    models_to_try = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash']
-    
-    last_error = ""
-    for model in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.7}
-        }
-        data = json.dumps(payload).encode('utf-8')
-        req_obj = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
-        try:
-            with urllib.request.urlopen(req_obj) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                text = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                if text:
-                    return {"status": "success", "text": text}
-        except urllib.error.HTTPError as e:
-            err_resp = e.read().decode('utf-8')
-            last_error = err_resp
-            continue
-        except Exception as e:
-            last_error = str(e)
-            continue
-            
-    raise HTTPException(status_code=500, detail=f"Yapay zeka modellerine ulaşılamadı. Son hata: {last_error}")
+class ChatTurn(BaseModel):
+    role: str
+    text: str
 
 class AskRequest(BaseModel):
     question: str
+    history: list[ChatTurn] = []
+
+def _gemini_call(model: str, contents: list, system: str) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {"contents": contents, "systemInstruction": {"parts": [{"text": system}]}, "generationConfig": {"temperature": 0.7}}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        result = json.loads(r.read().decode("utf-8"))
+    cand = (result.get("candidates") or [{}])[0]
+    parts = cand.get("content", {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if not text:
+        reason = cand.get("finishReason") or result.get("promptFeedback", {}).get("blockReason") or "boş yanıt"
+        raise ValueError(f"Model yanıt üretmedi ({reason})")
+    return text
+
+def _gemini(contents: list, system: str) -> str:
+    if not GEMINI_API_KEY:
+        raise HTTPException(status_code=500, detail="Sunucuda GEMINI_API_KEY tanımlı değil.")
+    order = ([_working_model["name"]] if _working_model["name"] else []) + [m for m in GEMINI_MODELS if m != _working_model["name"]]
+    last = ""
+    for model in order:
+        try:
+            text = _gemini_call(model, contents, system)
+            _working_model["name"] = model
+            return text
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")
+            try: last = json.loads(body).get("error", {}).get("message", body)
+            except Exception: last = body
+            print(f"Gemini {model} HTTP {e.code}: {last[:300]}")
+            if e.code in (400, 401, 403) and "API key" in last:
+                raise HTTPException(status_code=500, detail="Gemini API anahtarı geçersiz veya süresi dolmuş.")
+            if e.code == 429:
+                last = "Yapay zeka kullanım kotası doldu, biraz sonra tekrar deneyin."
+            continue
+        except Exception as e:
+            last = str(e)
+            print(f"Gemini {model} hata: {last[:300]}")
+            continue
+    raise HTTPException(status_code=502, detail=f"Yapay zeka yanıt veremedi. {last[:300]}")
+
+@app.post("/api/ai/email")
+async def improve_email(req: EmailRequest):
+    if not req.draftText.strip():
+        raise HTTPException(status_code=400, detail="Metin boş.")
+    system = ("Sen uzman bir metin yazarı ve kurumsal iletişim danışmanısın. Kullanıcının aceleyle, özensiz veya günlük dille "
+              "yazdığı metni, istenen tonda, doğrudan gönderilebilecek bir e-posta/mesaja dönüştür. Uygunsa bir konu satırı ekle. "
+              "Açıklama, yorum veya 'İşte metniniz' gibi giriş cümleleri yazma; sadece son metni ver. Uydurma bilgi ekleme.")
+    prompt = f"İstenen ton: {req.tone}\n\nKullanıcının metni:\n\"\"\"\n{req.draftText[:8000]}\n\"\"\""
+    text = await asyncio.to_thread(_gemini, [{"role": "user", "parts": [{"text": prompt}]}], system)
+    return {"status": "success", "text": text}
 
 @app.post("/api/ai/ask")
 async def ask_ai(req: AskRequest):
-    prompt = f"Sen kullanıcının sorularına yardımcı olan Türkçe konuşan zeki bir asistan yapay zekasın. Lütfen şu soruya veya mesaja en iyi şekilde cevap ver:\n\n{req.question}"
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="Soru boş.")
+    system = "Sen kullanıcının sorularına yardımcı olan, Türkçe konuşan, net ve doğru cevaplar veren bir asistansın. Emin olmadığın konularda bunu belirt."
+    contents = []
+    for t in req.history[-8:]:
+        contents.append({"role": "model" if t.role == "model" else "user", "parts": [{"text": t.text[:6000]}]})
+    contents.append({"role": "user", "parts": [{"text": req.question[:8000]}]})
+    text = await asyncio.to_thread(_gemini, contents, system)
+    return {"status": "success", "text": text}
 
-    models_to_try = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash']
-    
-    last_error = ""
-    for model in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.7}
-        }
-        data = json.dumps(payload).encode('utf-8')
-        req_obj = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
-        try:
-            with urllib.request.urlopen(req_obj) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                text = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                if text:
-                    return {"status": "success", "text": text}
-        except urllib.error.HTTPError as e:
-            err_resp = e.read().decode('utf-8')
-            last_error = err_resp
-            continue
-        except Exception as e:
-            last_error = str(e)
-            continue
-            
-            raise HTTPException(status_code=500, detail=f"Yapay zeka yanıt veremedi. Son hata: {last_error}")
+@app.get("/api/health")
+async def health():
+    return {"status": "ok", "ffmpeg": bool(FFMPEG), "gemini_key": bool(GEMINI_API_KEY), "model": _working_model["name"], "yt_dlp": yt_dlp.version.__version__}
 
 # --- Pano (Clipboard) Endpoints ---
 # Her kullanıcı kendi "Aktarma Anahtarı" ile çalışır. Anahtar sunucuda sadece
 # SHA-256 özeti (oda) olarak tutulur; başka anahtarla kimse dosyanı göremez.
 import hashlib
-import secrets, shutil
+import shutil
 MAX_FILE_BYTES = 1024 * 1024 * 1024        # dosya başına 1 GB
 MAX_TOTAL_BYTES = 3 * 1024 * 1024 * 1024   # sunucuda aynı anda en fazla 3 GB
 MIN_FREE_DISK = 300 * 1024 * 1024          # diskte en az 300 MB boş kalsın

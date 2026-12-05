@@ -198,24 +198,10 @@
 
   <!-- Version Label -->
   <div style="position: fixed; bottom: 10px; right: 10px; color: rgba(255,255,255,0.4); font-size: 11px; z-index: 9999; pointer-events: none; font-weight: 500; font-family: sans-serif;">
-    v2.0
+    v3.0
   </div>
 
-  <!-- ─── Scripts ─────────────────────────────────────────── -->
-  <script src="jspdf.umd.min.js"></script>
-  <script src="pdf-lib.min.js"></script>
-  <!-- PDF.js for rendering PDF pages to images and extracting text -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-  <script>
-    if (typeof pdfjsLib !== 'undefined') {
-      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    }
-  </script>
-  <!-- SheetJS for Excel/CSV reading -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="mammoth.min.js"></script>
-  <!-- html2pdf for proper PDF generation with formatting -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+  <!-- ─── Scripts (kütüphaneler araç kullanıldığında vendor/ klasöründen yüklenir) ─── -->
   <script src="app.js"></script>
 </body>
 </html>

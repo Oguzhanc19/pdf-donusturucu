@@ -25,7 +25,7 @@ const TOOLS = {
       { id: 'pdf-rotate', name: 'PDF Sayfa Döndürme', icon: '🔄', desc: 'PDF sayfalarını döndürür' },
       { id: 'pdf-delete-pages', name: 'PDF Sayfa Silme', icon: '🗑️', desc: 'PDF\'ten sayfa siler' },
       { id: 'pdf-watermark', name: 'PDF Filigran Ekleme', icon: '💧', desc: 'PDF\'e filigran ekler' },
-      { id: 'pdf-ocr', name: 'PDF\'ten Metin Çekme', icon: '🔍', desc: 'PDF\'ten metin çıkarır (OCR)' },
+      { id: 'pdf-ocr', name: 'PDF\'ten Metin Çekme', icon: '🔍', desc: 'PDF veya fotoğraftan metin çıkarır (Türkçe OCR)' },
     ]
   },
 
@@ -49,7 +49,7 @@ const TOOLS = {
     tools: [
       { id: 'video-download', name: 'URL\'den Video İndirme', icon: '⬇️', desc: 'URL\'den video indir' },
       { id: 'audio-download', name: 'URL\'den Ses İndirme', icon: '🎵', desc: 'URL\'den MP3 olarak ses indir' },
-      { id: 'video-convert', name: 'Video Format Dönüştürme', icon: '🔄', desc: 'Video formatını değiştir' },
+      { id: 'video-convert', name: 'Video Format Dönüştürme', icon: '🔄', desc: 'MP4, WEBM, MOV, MKV arasında dönüştür' },
       { id: 'video-compress', name: 'Video Sıkıştırma', icon: '📦', desc: 'Video boyutunu küçült' },
       { id: 'video-extract-audio', name: 'Videodan Ses Ayırma', icon: '🎧', desc: 'Videodan ses dosyasını çıkar' },
       { id: 'video-screenshot', name: 'Videodan Ekran Görüntüsü', icon: '📸', desc: 'Videodan kare yakala' },
@@ -514,7 +514,7 @@ function showProgress(visible) {
 }
 
 function updateProgress(percent, text, sub) {
-  $('progressBar').style.width = percent + '%';
+  if (typeof percent === 'number' && isFinite(percent)) $('progressBar').style.width = Math.max(0, Math.min(100, percent)) + '%';
   if (text) $('progressText').textContent = text;
   if (sub) $('progressSub').textContent = sub;
 }
@@ -645,1217 +645,1075 @@ function createFileUploadUI(container, { accept, multiple, icon, title, subtitle
   return { getFiles: () => files, clear: () => { files = []; updatePreview(); } };
 }
 
+
 // ═══════════════════════════════════════════════════════════
-// PDF TOOL RENDERERS
+// KÜTÜPHANE YÜKLEYİCİ — kütüphaneler sadece ilgili araç kullanılınca indirilir
+// (uygulamanın ilk açılışı hızlı olsun, mobil veri harcanmasın diye)
 // ═══════════════════════════════════════════════════════════
 
-// --- File Converter (Word/Excel/PPT → PDF) ---
-function renderFileConverter(workspace) {
-  const tool = appState.currentTool;
-  let acceptType = '';
-  let formatList = [];
+const VENDOR = 'vendor/';
+const LIBS = {
+  pdfjs: { src: 'pdf.min.js', ready: () => window.pdfjsLib, init: () => { pdfjsLib.GlobalWorkerOptions.workerSrc = VENDOR + 'pdf.worker.min.js'; } },
+  pdflib: { src: 'pdf-lib.min.js', ready: () => window.PDFLib },
+  fontkit: { src: 'fontkit.min.js', ready: () => window.fontkit },
+  mammoth: { src: 'mammoth.min.js', ready: () => window.mammoth },
+  qrcode: { src: 'qrcode.js', ready: () => window.qrcode },
+  barcode: { src: 'JsBarcode.min.js', ready: () => window.JsBarcode },
+  marked: { src: 'marked.min.js', ready: () => window.marked },
+  mediabunny: { src: 'mediabunny.min.js', ready: () => window.Mediabunny },
+  aac: { src: 'mediabunny-aac.min.js', ready: () => window.MediabunnyAacEncoder, deps: ['mediabunny'] },
+  mp3: { src: 'mediabunny-mp3.min.js', ready: () => window.MediabunnyMp3Encoder, deps: ['mediabunny'] },
+  tesseract: { src: 'tesseract/tesseract.min.js', ready: () => window.Tesseract },
+};
+const _libPromises = {};
 
-  if (tool.id === 'word-to-pdf') {
-    acceptType = '.doc,.docx';
-    formatList = ['DOC', 'DOCX'];
-  }
-
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Dosyanız tamamen tarayıcıda işlenir, hiçbir sunucuya gönderilmez. Dönüşüm tamamlandığında PDF olarak indirebilirsiniz.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertBtn" disabled>⚡ PDF'e Dönüştür</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: acceptType,
-    multiple: false,
-    icon: tool.icon,
-    title: `${tool.name.split('→')[0].trim()} Dosyası Seçin`,
-    subtitle: 'Dönüştürmek istediğiniz dosyayı seçin',
-    formats: formatList,
-    onFiles: (files) => {
-      $('convertBtn').disabled = files.length === 0;
-    }
-  });
-
-  $('convertBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(10, 'Dosya okunuyor...', files[0].name);
-
-    try {
-      if (tool.id === 'word-to-pdf') {
-        await convertWordToPdf(files[0]);
-      }
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
+function loadLib(name) {
+  const lib = LIBS[name];
+  if (!lib) return Promise.reject(new Error('Bilinmeyen kütüphane: ' + name));
+  if (lib.ready()) return Promise.resolve();
+  if (_libPromises[name]) return _libPromises[name];
+  _libPromises[name] = (async () => {
+    if (lib.deps) await loadLibs(lib.deps);
+    await new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = VENDOR + lib.src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Kütüphane yüklenemedi (' + lib.src + '). İnternet bağlantınızı kontrol edin.'));
+      document.head.appendChild(s);
+    });
+    if (!lib.ready()) throw new Error('Kütüphane başlatılamadı: ' + name);
+    if (lib.init) lib.init();
+  })();
+  _libPromises[name].catch(() => { delete _libPromises[name]; });
+  return _libPromises[name];
 }
 
-// --- Word → PDF conversion using mammoth.js ---
-async function convertWordToPdf(file) {
-  updateProgress(20, 'Word dosyası okunuyor...', '');
-  const arrayBuf = await readFileAsArrayBuffer(file);
+function loadLibs(names) { return Promise.all(names.map(loadLib)); }
 
-  updateProgress(40, 'İçerik çıkarılıyor...', 'Metin ve biçimlendirme işleniyor');
-
-  let htmlContent = '';
+// Bir araç işlemini standart şekilde çalıştırır: ilerleme ekranı + hata yakalama
+async function runTask(title, fn) {
+  showProgress(true);
+  updateProgress(3, title, 'Hazırlanıyor...');
   try {
-    const result = await mammoth.convertToHtml({ arrayBuffer: arrayBuf });
-    htmlContent = result.value;
-  } catch(e) {
-    // Fallback: try extracting raw text
-    try {
-      const result = await mammoth.extractRawText({ arrayBuffer: arrayBuf });
-      htmlContent = '<p>' + result.value.replace(/\n\n/g, '</p><p>').replace(/\n/g, '<br>') + '</p>';
-    } catch(e2) {
-      throw new Error('Word dosyası okunamadı. Lütfen .docx formatında olduğundan emin olun.');
-    }
+    await fn();
+  } catch (err) {
+    console.error(err);
+    showProgress(false);
+    showToast('❌ ' + friendlyError(err), true);
   }
+}
 
-  updateProgress(60, 'PDF oluşturuluyor...', 'Sayfa düzeni hazırlanıyor');
+function friendlyError(err) {
+  const m = (err && err.message) || String(err);
+  if (/password|encrypted|şifre/i.test(m) && /incorrect|invalid|wrong|yanlış/i.test(m)) return 'Şifre yanlış.';
+  if (/encrypted/i.test(m)) return 'Bu PDF şifreli. Önce "PDF Şifre Kaldırma" aracıyla şifresini kaldırın.';
+  if (/Invalid PDF|No PDF header|Failed to parse/i.test(m)) return 'Dosya geçerli bir PDF değil veya bozuk.';
+  return m;
+}
 
-  const container = document.createElement('div');
-  container.style.cssText = 'padding: 20mm; font-family: Arial, sans-serif; font-size: 14px; line-height: 1.6; color: #000; background: #fff; text-align: left; word-wrap: break-word;';
-  container.innerHTML = htmlContent;
+// ─── Dosya adı yardımcıları ─────────────────────────────
+function baseName(name) { return (name || 'dosya').replace(/\.[^.]+$/, ''); }
+function extOf(name) { const m = /\.([^.]+)$/.exec(name || ''); return m ? m[1].toLowerCase() : ''; }
 
-  const opt = {
-    margin:       0,
-    filename:     file.name.replace(/\.(docx?|doc)$/i, '.pdf'),
-    image:        { type: 'jpeg', quality: 0.98 },
-    html2canvas:  { scale: 2, useCORS: true },
-    jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' }
-  };
-
+// ─── Resim yardımcıları ─────────────────────────────────
+// EXIF yönünü uygular, HEIC dışındaki tüm tarayıcı formatlarını açar
+async function decodeImage(file) {
   try {
-    const pdfBlob = await html2pdf().set(opt).from(container).outputPdf('blob');
-    updateProgress(95, 'PDF kaydediliyor...', '');
-    showSuccessOverlay(pdfBlob, opt.filename, `Word → PDF dönüştürüldü (${formatFileSize(pdfBlob.size)})`);
+    return await createImageBitmap(file, { imageOrientation: 'from-image' });
   } catch (e) {
-    throw new Error('PDF oluşturma sırasında bir hata oluştu: ' + e.message);
+    const url = URL.createObjectURL(file);
+    try { return await loadImage(url); }
+    catch (e2) { throw new Error(`${file.name} açılamadı. Desteklenmeyen resim formatı olabilir.`); }
+    finally { setTimeout(() => URL.revokeObjectURL(url), 5000); }
   }
 }
 
-// --- AI Email Improver ---
-function renderAiEmailImprover(workspace) {
-  workspace.innerHTML = `
-    <div class="info-card" style="background: linear-gradient(135deg, #10b98122, #05966922); border-color: #10b981;">
-      <span class="info-icon">🤖</span>
-      <p>Özensiz veya hızlıca yazdığınız metinleri saniyeler içinde <strong>profesyonel, kurumsal ve kusursuz</strong> bir e-postaya dönüştürür. Ücretsiz Google Gemini API altyapısını kullanır.</p>
-    </div>
-    
-    <div class="tool-input-group" id="apiKeyGroup" style="display: none;">
-      <!-- API anahtarı artık sunucuda güvenle saklanıyor -->
-    </div>
-
-    <div class="tool-input-group" style="margin-top: 1rem;">
-      <label class="tool-label">✍️ Taslak Metniniz</label>
-      <textarea class="tool-input" id="draftInput" rows="5" placeholder="Örn: abi şu işi halledemedik yarın göndericem kusura bakma..."></textarea>
-    </div>
-
-    <div class="tool-input-group">
-      <label class="tool-label">🎯 İstenen Ton / Üslup</label>
-      <select class="tool-select" id="emailTone">
-        <option value="Çok profesyonel ve ciddi bir kurumsal e-posta">Kurumsal & Ciddi</option>
-        <option value="Profesyonel ama samimi ve kibar bir e-posta">Profesyonel & Samimi</option>
-        <option value="Özür dileyen, durumu açıklayan profesyonel bir e-posta">Özür & Telafi</option>
-        <option value="İkna edici, pazarlama/satış odaklı profesyonel bir e-posta">İkna Edici / Satış</option>
-      </select>
-    </div>
-
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="improveBtn" disabled style="background: linear-gradient(135deg, #10b981, #059669); border-color: #059669;">✨ Profesyonelleştir</button>
-    </div>
-
-    <div id="aiResultContainer" style="display: none; margin-top: 1.5rem;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-        <label class="tool-label" style="margin: 0;">✅ Profesyonel Sonuç</label>
-        <button id="copyAiBtn" style="background: none; border: none; color: #10b981; cursor: pointer; display: flex; align-items: center; gap: 5px; font-weight: bold; font-family: inherit; font-size: 0.9rem;">
-          📋 Kopyala
-        </button>
-      </div>
-      <textarea class="tool-input" id="aiOutput" rows="8" readonly style="background-color: #1e293b; border-color: #10b98155; color: #f8fafc;"></textarea>
-    </div>
-  `;
-
-  const checkInputs = () => {
-    $('improveBtn').disabled = !$('draftInput').value.trim();
-  };
-
-  $('draftInput').addEventListener('input', checkInputs);
-
-  $('draftInput').addEventListener('input', function() {
-    this.style.height = 'auto';
-    this.style.height = (this.scrollHeight) + 'px';
-  });
-
-  $('copyAiBtn').addEventListener('click', () => {
-    const text = $('aiOutput').value;
-    if (text) {
-      navigator.clipboard.writeText(text);
-      showToast('✅ Metin panoya kopyalandı');
-    }
-  });
-
-  $('improveBtn').addEventListener('click', async () => {
-    const draftText = $('draftInput').value.trim();
-    const tone = $('emailTone').value;
-
-    if (!draftText) return;
-
-    const btn = $('improveBtn');
-    btn.disabled = true;
-    btn.innerHTML = '⏳ Yapay zeka düşünüyor...';
-    $('aiResultContainer').style.display = 'none';
-
-    try {
-      const response = await fetch('https://yt-sunucu.onrender.com/api/ai/email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ draftText, tone })
-      });
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.detail || 'Sunucuya ulaşılamadı.');
-      }
-
-      const responseData = await response.json();
-      
-      if (!responseData || responseData.status !== "success" || !responseData.text) {
-        throw new Error('Geçersiz yapay zeka yanıtı.');
-      }
-
-      const generatedText = responseData.text;
-
-      $('aiOutput').value = generatedText.trim();
-      $('aiResultContainer').style.display = 'block';
-      
-      $('aiOutput').style.height = 'auto';
-      $('aiOutput').style.height = ($('aiOutput').scrollHeight) + 'px';
-      
-      showToast('✨ E-postanız profesyonelleştirildi');
-    } catch (err) {
-      showToast('❌ Hata oluştu: ' + err.message, true);
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = '✨ Profesyonelleştir';
-    }
+function canvasToBlob(canvas, type = 'image/png', quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(b => b ? resolve(b) : reject(new Error('Resim oluşturulamadı (çok büyük olabilir).')), type, quality);
   });
 }
 
-// --- AI Chat ---
-function renderAiChat(workspace) {
-  workspace.innerHTML = `
-    <div class="info-card" style="background: linear-gradient(135deg, #10b98122, #05966922); border-color: #10b981;">
-      <span class="info-icon">💬</span>
-      <p>Yapay zekaya istediğiniz herhangi bir soruyu sorun veya bir konu hakkında yardım isteyin. Arka planda en güçlü <strong>Google Gemini</strong> modelleri kullanılarak size anında cevap verilir.</p>
-    </div>
-    
-    <div class="tool-input-group" style="margin-top: 1.5rem;">
-      <label class="tool-label">Soru veya İsteğiniz</label>
-      <textarea class="tool-input" id="askInput" rows="4" placeholder="Örn: Python'da liste nasıl sıralanır? veya Mars'a yolculuk ne kadar sürer?"></textarea>
-    </div>
-
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="askBtn" disabled style="background: linear-gradient(135deg, #10b981, #059669); border-color: #059669;">🚀 Gönder</button>
-    </div>
-
-    <div id="askResultContainer" style="display: none; margin-top: 1.5rem;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-        <label class="tool-label" style="margin: 0;">🤖 Yapay Zeka Yanıtı</label>
-        <button id="copyChatBtn" style="background: none; border: none; color: #10b981; cursor: pointer; display: flex; align-items: center; gap: 5px; font-weight: bold; font-family: inherit; font-size: 0.9rem;">
-          📋 Kopyala
-        </button>
-      </div>
-      <textarea class="tool-input" id="askOutput" rows="8" readonly style="background-color: #1e293b; border-color: #10b98155; color: #f8fafc; line-height: 1.6;"></textarea>
-    </div>
-  `;
-
-  const checkInputs = () => {
-    $('askBtn').disabled = !$('askInput').value.trim();
-  };
-
-  $('askInput').addEventListener('input', checkInputs);
-
-  $('askInput').addEventListener('input', function() {
-    this.style.height = 'auto';
-    this.style.height = (this.scrollHeight) + 'px';
-  });
-
-  $('copyChatBtn').addEventListener('click', () => {
-    const text = $('askOutput').value;
-    if (text) {
-      navigator.clipboard.writeText(text);
-      showToast('✅ Yanıt panoya kopyalandı');
-    }
-  });
-
-  $('askBtn').addEventListener('click', async () => {
-    const question = $('askInput').value.trim();
-    if (!question) return;
-
-    const btn = $('askBtn');
-    btn.disabled = true;
-    btn.innerHTML = '⏳ Düşünüyor...';
-    $('askResultContainer').style.display = 'none';
-
-    try {
-      const response = await fetch('https://yt-sunucu.onrender.com/api/ai/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question })
-      });
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.detail || 'Sunucuya ulaşılamadı.');
-      }
-
-      const responseData = await response.json();
-      
-      if (!responseData || responseData.status !== "success" || !responseData.text) {
-        throw new Error('Geçersiz yapay zeka yanıtı.');
-      }
-
-      $('askOutput').value = responseData.text.trim();
-      $('askResultContainer').style.display = 'block';
-      
-      $('askOutput').style.height = 'auto';
-      $('askOutput').style.height = ($('askOutput').scrollHeight) + 'px';
-      
-    } catch (err) {
-      showToast('❌ Hata: ' + err.message, true);
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = '🚀 Gönder';
-    }
-  });
+// Girdi formatını korur (JPG→JPG, PNG→PNG, WEBP→WEBP); diğerleri PNG olur
+function outputTypeFor(file) {
+  const t = (file.type || '').toLowerCase();
+  if (t === 'image/jpeg' || /\.jpe?g$/i.test(file.name)) return { mime: 'image/jpeg', ext: 'jpg', quality: 0.92 };
+  if (t === 'image/webp' || /\.webp$/i.test(file.name)) return { mime: 'image/webp', ext: 'webp', quality: 0.92 };
+  return { mime: 'image/png', ext: 'png' };
 }
 
-// --- IMG → PDF ---
-function renderImgToPdf(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Seçtiğiniz tüm resimler sırasıyla <strong>tek bir PDF</strong> dosyasında birleştirilecektir. Her resim ayrı bir sayfa olur.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertBtn" disabled>⚡ PDF Oluştur</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: true,
-    icon: '🖼️',
-    title: 'Resim Ekle',
-    subtitle: 'PDF\'e dönüştürmek istediğiniz resimleri seçin',
-    formats: ['JPG', 'PNG', 'BMP', 'GIF', 'WEBP'],
-    onFiles: (files) => {
-      $('convertBtn').disabled = files.length === 0;
-    }
-  });
-
-  $('convertBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(0, 'PDF oluşturuluyor...', 'Resimler işleniyor');
-
-    try {
-      const { jsPDF } = window.jspdf;
-
-      let doc = null;
-      for (let i = 0; i < files.length; i++) {
-        updateProgress((i / files.length) * 90, `İşleniyor... (${i + 1}/${files.length})`, files[i].name);
-
-        const imgData = await readFileAsDataURL(files[i]);
-        const dims = await getImageDimensions(imgData);
-
-        const maxW = 210, maxH = 297;
-        let pw, ph;
-        const ratio = dims.width / dims.height;
-        if (ratio > maxW / maxH) { pw = maxW; ph = maxW / ratio; }
-        else { ph = maxH; pw = maxH * ratio; }
-
-        if (!doc) {
-          doc = new jsPDF({ orientation: pw > ph ? 'landscape' : 'portrait', unit: 'mm', format: [pw, ph], compress: true });
-        } else {
-          doc.addPage([pw, ph], pw > ph ? 'landscape' : 'portrait');
-        }
-        doc.addImage(imgData, 'JPEG', 0, 0, pw, ph, undefined, 'MEDIUM');
-        await sleep(30);
-      }
-
-      updateProgress(95, 'PDF kaydediliyor...', 'Neredeyse bitti');
-      await sleep(200);
-
-      const blob = doc.output('blob');
-      showSuccessOverlay(blob, 'Resimler.pdf', `${files.length} resim → PDF (${formatFileSize(blob.size)})`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  return c;
 }
 
-// --- PDF → Word ---
-function renderPdfToWord(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>PDF'teki metinler pdf.js ile çıkarılarak bir metin dosyası (.txt) olarak indirilir. Tüm sayfaların metin içeriği çıkarılır.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertBtn" disabled>⚡ Metni Çıkar ve İndir</button>
-    </div>`;
+// ─── ZIP oluşturucu (sıkıştırmasız, bağımlılıksız) ──────
+// Telefonlar art arda birden fazla indirmeyi engellediği için çoklu çıktılar tek ZIP olarak verilir.
+const _crcTable = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = _crcTable[(c ^ u8[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
 
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '📃',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Metin çıkarmak istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('convertBtn').disabled = files.length === 0; }
-  });
-
-  $('convertBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(10, 'PDF okunuyor...', 'pdf.js ile metin çıkarılıyor');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-
-      // Use pdf.js for text extraction
-      const loadingTask = pdfjsLib.getDocument({ data: arrayBuf });
-      const pdf = await loadingTask.promise;
-      const totalPages = pdf.numPages;
-      let allText = '';
-
-      for (let i = 1; i <= totalPages; i++) {
-        updateProgress(10 + (i / totalPages) * 80, `Sayfa ${i}/${totalPages}`, 'Metin çıkarılıyor');
-
-        const page = await pdf.getPage(i);
-        const textContent = await page.getTextContent();
-        const pageText = textContent.items
-          .map(item => item.str)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-        allText += `--- Sayfa ${i} ---\n\n`;
-        if (pageText) {
-          allText += pageText + '\n\n';
-        } else {
-          allText += '[Bu sayfa metin içermiyor — görsel içerik olabilir]\n\n';
-        }
-      }
-
-      updateProgress(95, 'Dosya hazırlanıyor...', '');
-      const blob = new Blob([allText], { type: 'text/plain;charset=utf-8' });
-      showSuccessOverlay(blob, files[0].name.replace('.pdf', '.txt'), `${totalPages} sayfadan metin çıkarıldı`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
+async function makeZip(entries) {
+  // entries: [{name, blob}]
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+  const used = new Set();
+  const d = new Date();
+  const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  for (const e of entries) {
+    let name = e.name, i = 2;
+    while (used.has(name)) name = baseName(e.name) + ` (${i++}).` + extOf(e.name);
+    used.add(name);
+    const nameBytes = enc.encode(name);
+    const data = new Uint8Array(await e.blob.arrayBuffer());
+    const crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true); local.setUint16(4, 20, true); local.setUint16(6, 0x0800, true);
+    local.setUint16(8, 0, true); local.setUint16(10, dosTime, true); local.setUint16(12, dosDate, true);
+    local.setUint32(14, crc, true); local.setUint32(18, data.length, true); local.setUint32(22, data.length, true);
+    local.setUint16(26, nameBytes.length, true); local.setUint16(28, 0, true);
+    parts.push(local.buffer, nameBytes, data);
+    const cen = new DataView(new ArrayBuffer(46));
+    cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true); cen.setUint16(6, 20, true); cen.setUint16(8, 0x0800, true);
+    cen.setUint16(10, 0, true); cen.setUint16(12, dosTime, true); cen.setUint16(14, dosDate, true);
+    cen.setUint32(16, crc, true); cen.setUint32(20, data.length, true); cen.setUint32(24, data.length, true);
+    cen.setUint16(28, nameBytes.length, true); cen.setUint32(42, offset, true);
+    central.push(cen.buffer, nameBytes);
+    offset += 30 + nameBytes.length + data.length;
+  }
+  const cenSize = central.reduce((s, p) => s + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, cenSize, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer], { type: 'application/zip' });
 }
 
-// --- PDF → JPG ---
-function renderPdfToJpg(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>PDF sayfaları pdf.js ile render edilerek gerçek JPG resimlerine dönüştürülür. Her sayfa ayrı bir resim olarak indirilir.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertBtn" disabled>⚡ JPG'ye Dönüştür</button>
-    </div>
-    <div id="pdfJpgResults"></div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '📸',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Resme dönüştürmek istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('convertBtn').disabled = files.length === 0; }
-  });
-
-  $('convertBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(10, 'PDF okunuyor...', '');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const baseName = files[0].name.replace(/\.pdf$/i, '');
-
-      // Use pdf.js to render pages to canvas
-      const loadingTask = pdfjsLib.getDocument({ data: arrayBuf });
-      const pdf = await loadingTask.promise;
-      const totalPages = pdf.numPages;
-
-      const results = $('pdfJpgResults');
-      results.innerHTML = '<div class="tool-section-title">📸 OLUŞTURULAN RESİMLER</div>';
-
-      const imageBlobs = [];
-
-      for (let i = 1; i <= totalPages; i++) {
-        updateProgress(10 + (i / totalPages) * 80, `Sayfa ${i}/${totalPages}`, 'JPG\'ye dönüştürülüyor');
-
-        const page = await pdf.getPage(i);
-        const scale = 2; // High quality rendering
-        const viewport = page.getViewport({ scale });
-
-        const canvas = document.createElement('canvas');
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        const ctx = canvas.getContext('2d');
-
-        // White background for JPG
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        await page.render({
-          canvasContext: ctx,
-          viewport: viewport
-        }).promise;
-
-        // Convert canvas to JPG blob
-        const jpgBlob = await new Promise(resolve => {
-          canvas.toBlob(resolve, 'image/jpeg', 0.92);
-        });
-
-        imageBlobs.push({ blob: jpgBlob, pageNum: i });
-
-        // Create preview and download button
-        const thumbCanvas = document.createElement('canvas');
-        const thumbScale = 150 / viewport.width;
-        thumbCanvas.width = 150;
-        thumbCanvas.height = viewport.height * thumbScale;
-        const thumbCtx = thumbCanvas.getContext('2d');
-        thumbCtx.drawImage(canvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
-
-        const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.6);
-        const blobUrl = URL.createObjectURL(jpgBlob);
-
-        const resultItem = document.createElement('div');
-        resultItem.className = 'tool-result';
-        resultItem.style.marginTop = '0.5rem';
-        resultItem.innerHTML = `
-          <div class="tool-result-header" style="align-items:center;">
-            <div style="display:flex;align-items:center;gap:0.75rem;">
-              <img src="${thumbUrl}" alt="Sayfa ${i}" style="width:60px;border-radius:4px;border:1px solid rgba(255,255,255,0.1);">
-              <div>
-                <span class="tool-result-title">Sayfa ${i}</span>
-                <div style="font-size:0.7rem;color:var(--text-secondary);margin-top:2px;">${Math.round(viewport.width/2)}×${Math.round(viewport.height/2)}px · ${formatFileSize(jpgBlob.size)}</div>
-              </div>
-            </div>
-            <a href="${blobUrl}" download="${baseName}_sayfa${i}.jpg" class="tool-btn tool-btn-success" style="flex:0;padding:0.4rem 0.8rem;font-size:0.72rem;text-decoration:none;">📥 İndir</a>
-          </div>`;
-        results.appendChild(resultItem);
-      }
-
-      // Add "Download All" button if multiple pages
-      if (totalPages > 1) {
-        const downloadAllDiv = document.createElement('div');
-        downloadAllDiv.className = 'tool-btn-row';
-        downloadAllDiv.style.marginTop = '1rem';
-        downloadAllDiv.innerHTML = `<button class="tool-btn tool-btn-primary" id="downloadAllJpg">📥 Tümünü İndir (${totalPages} resim)</button>`;
-        results.appendChild(downloadAllDiv);
-
-        document.getElementById('downloadAllJpg').addEventListener('click', () => {
-          imageBlobs.forEach(({ blob, pageNum }) => {
-            downloadBlob(blob, `${baseName}_sayfa${pageNum}.jpg`);
-          });
-          showToast(`📥 ${totalPages} resim indiriliyor...`);
-        });
-      }
-
-      showProgress(false);
-      showToast(`✅ ${totalPages} sayfa JPG'ye dönüştürüldü`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
+// Tek çıktı → doğrudan, birden fazla → ZIP
+async function deliverOutputs(outputs, zipName, info) {
+  if (!outputs.length) throw new Error('Hiçbir dosya işlenemedi.');
+  if (outputs.length === 1) {
+    showSuccessOverlay(outputs[0].blob, outputs[0].name, info || `${outputs[0].name} hazır (${formatFileSize(outputs[0].blob.size)})`);
+    return;
+  }
+  updateProgress(97, 'ZIP hazırlanıyor...', `${outputs.length} dosya`);
+  const zip = await makeZip(outputs);
+  showSuccessOverlay(zip, zipName, info || `${outputs.length} dosya tek ZIP içinde (${formatFileSize(zip.size)})`);
 }
 
-// --- PDF Merge ---
-function renderPdfMerge(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Birden fazla PDF dosyasını seçin ve hepsini tek bir PDF'te birleştirin. Dosyalar seçim sırasına göre birleştirilir.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="mergeBtn" disabled>⚡ PDF'leri Birleştir</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: true,
-    icon: '📎',
-    title: 'PDF Dosyalarını Seçin',
-    subtitle: 'Birleştirmek istediğiniz PDF\'leri seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('mergeBtn').disabled = files.length < 2; }
-  });
-
-  $('mergeBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length < 2) return;
-
-    showProgress(true);
-    updateProgress(0, 'PDF\'ler birleştiriliyor...', '');
-
-    try {
-      const mergedPdf = await PDFLib.PDFDocument.create();
-
-      for (let i = 0; i < files.length; i++) {
-        updateProgress((i / files.length) * 90, `İşleniyor... (${i + 1}/${files.length})`, files[i].name);
-        const arrayBuf = await readFileAsArrayBuffer(files[i]);
-        const pdf = await PDFLib.PDFDocument.load(arrayBuf);
-        const pages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
-        pages.forEach(p => mergedPdf.addPage(p));
-        await sleep(30);
-      }
-
-      updateProgress(95, 'PDF kaydediliyor...', '');
-      const pdfBytes = await mergedPdf.save();
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      showSuccessOverlay(blob, 'Birlestirilmis.pdf', `${files.length} PDF birleştirildi (${formatFileSize(blob.size)})`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
+// ─── PDF yardımcıları ───────────────────────────────────
+async function loadPdfDoc(file, opts = {}) {
+  await loadLib('pdflib');
+  const buf = await file.arrayBuffer();
+  try {
+    return await PDFLib.PDFDocument.load(buf, opts);
+  } catch (e) {
+    if (/encrypt/i.test(e.message) && opts.password === undefined) {
+      throw new Error('Bu PDF şifreli. Önce "PDF Şifre Kaldırma" aracıyla şifresini kaldırın.');
     }
-  });
+    throw e;
+  }
 }
 
-// --- PDF Split ---
-function renderPdfSplit(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" id="splitOptions" style="display:none;margin-top:1rem;">
-      <label class="tool-label">Sayfa Aralığı (örn: 1-3, 5, 7-10)</label>
-      <input type="text" class="tool-input" id="splitRange" placeholder="1-3, 5, 7-10">
-    </div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>PDF'i sayfa numaralarına göre bölün. Virgülle ayrılmış sayfa numaraları veya aralıklar belirtin.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="splitBtn" disabled>⚡ PDF'i Böl</button>
-    </div>`;
-
-  let pageCount = 0;
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '✂️',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Bölmek istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: async (files) => {
-      if (files.length > 0) {
-        try {
-          const buf = await readFileAsArrayBuffer(files[0]);
-          const pdf = await PDFLib.PDFDocument.load(buf);
-          pageCount = pdf.getPageCount();
-          $('splitOptions').style.display = 'block';
-          $('splitRange').placeholder = `1-${pageCount} (toplam ${pageCount} sayfa)`;
-          $('splitBtn').disabled = false;
-        } catch(e) {
-          showToast('❌ PDF okunamadı', true);
-        }
-      } else {
-        $('splitOptions').style.display = 'none';
-        $('splitBtn').disabled = true;
-      }
-    }
-  });
-
-  $('splitBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const rangeText = $('splitRange').value.trim();
-    if (!rangeText) { showToast('⚠️ Sayfa aralığı girin', true); return; }
-
-    showProgress(true);
-    updateProgress(20, 'PDF bölünüyor...', '');
-
-    try {
-      const indices = parsePageRange(rangeText, pageCount);
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const srcPdf = await PDFLib.PDFDocument.load(arrayBuf);
-      const newPdf = await PDFLib.PDFDocument.create();
-      const pages = await newPdf.copyPages(srcPdf, indices);
-      pages.forEach(p => newPdf.addPage(p));
-
-      updateProgress(90, 'Kaydediliyor...', '');
-      const pdfBytes = await newPdf.save();
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      showSuccessOverlay(blob, 'Bolunmus.pdf', `${indices.length} sayfa çıkarıldı (${formatFileSize(blob.size)})`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
+async function savePdf(doc, name, info) {
+  updateProgress(92, 'PDF kaydediliyor...', '');
+  const bytes = await doc.save({ useObjectStreams: true });
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  showSuccessOverlay(blob, name, info + ` (${formatFileSize(blob.size)})`);
 }
 
+// "1-3, 5, 8-" gibi aralıkları sıfır tabanlı sayfa indekslerine çevirir; hatalı girişte açıklayıcı hata verir
 function parsePageRange(text, maxPage) {
   const indices = new Set();
-  const parts = text.split(',');
+  const parts = String(text).split(/[,;]+/).map(s => s.trim()).filter(Boolean);
+  if (!parts.length) throw new Error('Sayfa numarası girin (örn: 1-3, 5).');
   for (const part of parts) {
-    const trimmed = part.trim();
-    if (trimmed.includes('-')) {
-      const [start, end] = trimmed.split('-').map(Number);
-      for (let i = start; i <= end && i <= maxPage; i++) {
-        if (i >= 1) indices.add(i - 1);
-      }
+    const m = /^(\d*)\s*[-–]\s*(\d*)$/.exec(part);
+    if (m) {
+      const a = m[1] ? parseInt(m[1]) : 1;
+      const b = m[2] ? parseInt(m[2]) : maxPage;
+      if (a > b) throw new Error(`"${part}" aralığı hatalı.`);
+      for (let i = a; i <= Math.min(b, maxPage); i++) if (i >= 1) indices.add(i - 1);
+    } else if (/^\d+$/.test(part)) {
+      const n = parseInt(part);
+      if (n < 1 || n > maxPage) throw new Error(`${n}. sayfa yok (PDF ${maxPage} sayfa).`);
+      indices.add(n - 1);
     } else {
-      const n = parseInt(trimmed);
-      if (n >= 1 && n <= maxPage) indices.add(n - 1);
+      throw new Error(`"${part}" anlaşılamadı. Örnek: 1-3, 5, 7-10`);
     }
   }
+  if (!indices.size) throw new Error(`Girilen sayfalar PDF'te yok (PDF ${maxPage} sayfa).`);
   return Array.from(indices).sort((a, b) => a - b);
 }
 
-// --- PDF Compress ---
-function renderPdfCompress(workspace) {
+// Türkçe karakterleri destekleyen yazı tipini PDF'e gömer
+const _fontCache = {};
+async function fetchFont(file) {
+  if (!_fontCache[file]) {
+    _fontCache[file] = fetch(VENDOR + 'fonts/' + file).then(r => {
+      if (!r.ok) throw new Error('Yazı tipi yüklenemedi');
+      return r.arrayBuffer();
+    });
+  }
+  return _fontCache[file];
+}
+async function embedUnicodeFont(doc, style = 'Regular') {
+  await loadLibs(['pdflib', 'fontkit']);
+  doc.registerFontkit(window.fontkit);
+  return doc.embedFont(await fetchFont(`LiberationSans-${style}.ttf`), { subset: true });
+}
+
+
+// ═══════════════════════════════════════════════════════════
+// PDF ARAÇLARI
+// ═══════════════════════════════════════════════════════════
+
+function pdfToolShell(workspace, { inputs = '', info = '', button, btnId, btnClass = 'tool-btn-primary', extra = '' }) {
   workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>PDF dosyanızın boyutunu küçültür. Tarayıcı tabanlı sıkıştırma uygulanır.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="compressBtn" disabled>⚡ PDF'i Sıkıştır</button>
-    </div>`;
+    ${inputs}
+    ${info ? `<div class="info-card"><span class="info-icon">💡</span><p>${info}</p></div>` : ''}
+    <div class="tool-btn-row"><button class="tool-btn ${btnClass}" id="${btnId}" disabled>${button}</button></div>
+    ${extra}`;
+}
 
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '📦',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Sıkıştırmak istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('compressBtn').disabled = files.length === 0; }
+// ─── Word → PDF ─────────────────────────────────────────
+function renderFileConverter(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'convertBtn', button: '⚡ PDF\'e Dönüştür',
+    info: 'Dosyanız tamamen tarayıcıda işlenir, hiçbir sunucuya gönderilmez. Başlıklar, kalın/italik yazılar, listeler, tablolar ve resimler korunur; PDF\'teki metin seçilebilir ve aranabilir olur.',
   });
-
-  $('compressBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(30, 'PDF sıkıştırılıyor...', 'Dosya okunuyor');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const origSize = files[0].size;
-
-      updateProgress(50, 'Sıkıştırılıyor...', 'Sayfalar işleniyor');
-      const pdfDoc = await PDFLib.PDFDocument.load(arrayBuf, { ignoreEncryption: true });
-
-      // Remove metadata to reduce size
-      pdfDoc.setTitle('');
-      pdfDoc.setAuthor('');
-      pdfDoc.setSubject('');
-      pdfDoc.setKeywords([]);
-      pdfDoc.setProducer('');
-      pdfDoc.setCreator('');
-
-      updateProgress(80, 'Kaydediliyor...', '');
-      const pdfBytes = await pdfDoc.save({
-        useObjectStreams: true,
-        addDefaultPage: false,
-      });
-
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      const savedPercent = Math.max(0, ((origSize - blob.size) / origSize * 100)).toFixed(1);
-      showSuccessOverlay(blob, 'Sikistirilmis.pdf',
-        `Orijinal: ${formatFileSize(origSize)} → Sıkıştırılmış: ${formatFileSize(blob.size)} (${savedPercent}% küçüldü)`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.docx', multiple: false, icon: '📝', title: 'Word Dosyası Seçin',
+    subtitle: 'Dönüştürmek istediğiniz .docx dosyasını seçin', formats: ['DOCX'],
+    onFiles: files => { $('convertBtn').disabled = !files.length; }
+  });
+  $('convertBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    runTask('Word → PDF', () => convertWordToPdf(file));
   });
 }
 
-// --- PDF Encrypt ---
-function renderPdfEncrypt(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔑 Şifre Belirleyin</label>
-      <input type="password" class="tool-input" id="pdfPassword" placeholder="PDF şifresi girin">
-    </div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>PDF'inize şifre ekleyin. Şifrelenmiş PDF açılırken bu şifre istenecektir. İşlem tamamen tarayıcıda gerçekleşir.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="encryptBtn" disabled>🔒 Şifrele</button>
-    </div>`;
+async function convertWordToPdf(file) {
+  if (/\.doc$/i.test(file.name)) throw new Error('Eski .doc formatı desteklenmiyor. Dosyayı Word\'de açıp "Farklı Kaydet → .docx" yapın.');
+  updateProgress(10, 'Word dosyası okunuyor...', file.name);
+  await loadLibs(['mammoth', 'pdflib', 'fontkit']);
+  let html;
+  try {
+    html = (await mammoth.convertToHtml({ arrayBuffer: await file.arrayBuffer() }, {
+      styleMap: ["p[style-name='Title'] => h1.title:fresh", "p[style-name='Subtitle'] => h2:fresh", "p[style-name='Puesto'] => h1:fresh", "p[style-name='Konu Başlığı'] => h1:fresh", "p[style-name='Quote'] => blockquote:fresh"],
+    })).value;
+  } catch (e) {
+    throw new Error('Word dosyası okunamadı. Dosyanın bozuk olmadığından ve .docx formatında olduğundan emin olun.');
+  }
+  updateProgress(35, 'Sayfa düzeni hazırlanıyor...', 'Yazı tipleri yükleniyor');
+  const doc = await PDFLib.PDFDocument.create();
+  const fonts = {
+    r: await embedUnicodeFont(doc, 'Regular'), b: await embedUnicodeFont(doc, 'Bold'),
+    i: await embedUnicodeFont(doc, 'Italic'), bi: await embedUnicodeFont(doc, 'BoldItalic'),
+  };
+  updateProgress(55, 'PDF oluşturuluyor...', '');
+  const layout = new PdfLayout(doc, fonts);
+  const body = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html').body;
+  await layout.renderBlocks(body.childNodes, 0);
+  if (doc.getPageCount() === 0) layout.newPage();
+  doc.setTitle(baseName(file.name));
+  await savePdf(doc, baseName(file.name) + '.pdf', `Word → PDF: ${doc.getPageCount()} sayfa`);
+}
 
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '🔒',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Şifrelemek istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('encryptBtn').disabled = files.length === 0; }
-  });
+class PdfLayout {
+  constructor(doc, fonts) {
+    this.doc = doc; this.fonts = fonts;
+    this.W = 595.28; this.H = 841.89; this.M = 56;
+    this.page = null; this.y = 0;
+  }
+  get contentW() { return this.W - 2 * this.M; }
+  newPage() { this.page = this.doc.addPage([this.W, this.H]); this.y = this.H - this.M; }
+  ensure(h) { if (!this.page || this.y - h < this.M) this.newPage(); }
+  font(st) { return st.b && st.i ? this.fonts.bi : st.b ? this.fonts.b : st.i ? this.fonts.i : this.fonts.r; }
 
-  $('encryptBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    const password = $('pdfPassword').value;
-    if (files.length === 0) return;
-    if (!password) { showToast('⚠️ Lütfen şifre girin', true); return; }
+  // Satır içi öğeleri [{text, b, i, u, img}] parçalarına ayırır
+  collectRuns(nodes, st = {}, out = []) {
+    for (const n of nodes) {
+      if (n.nodeType === 3) { out.push({ text: n.textContent.replace(/[\t\r\n]+/g, ' '), ...st }); continue; }
+      if (n.nodeType !== 1) continue;
+      const tag = n.tagName.toLowerCase();
+      if (tag === 'br') { out.push({ br: true }); continue; }
+      if (tag === 'img') { out.push({ img: n.getAttribute('src') }); continue; }
+      const s2 = { ...st };
+      if (tag === 'strong' || tag === 'b') s2.b = true;
+      if (tag === 'em' || tag === 'i') s2.i = true;
+      if (tag === 'u' || tag === 'a') s2.u = true;
+      this.collectRuns(n.childNodes, s2, out);
+    }
+    return out;
+  }
 
-    showProgress(true);
-    updateProgress(20, 'PDF şifreleniyor...', 'Sayfalar işleniyor');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-
-      // Re-render the PDF pages as images and create a new password-free PDF
-      // that is visually identical but uses jsPDF's built-in encryption
-      const loadingTask = pdfjsLib.getDocument({ data: arrayBuf });
-      const pdf = await loadingTask.promise;
-      const totalPages = pdf.numPages;
-
-      const { jsPDF } = window.jspdf;
-      let doc = null;
-
-      for (let i = 1; i <= totalPages; i++) {
-        updateProgress(20 + (i / totalPages) * 60, `Sayfa ${i}/${totalPages}`, 'Şifreleniyor');
-
-        const page = await pdf.getPage(i);
-        const scale = 2;
-        const viewport = page.getViewport({ scale });
-
-        const canvas = document.createElement('canvas');
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        await page.render({
-          canvasContext: ctx,
-          viewport: viewport
-        }).promise;
-
-        const imgData = canvas.toDataURL('image/jpeg', 0.92);
-
-        // Calculate page size in mm
-        const mmWidth = (viewport.width / scale) * 0.264583;
-        const mmHeight = (viewport.height / scale) * 0.264583;
-
-        if (!doc) {
-          doc = new jsPDF({
-            orientation: mmWidth > mmHeight ? 'landscape' : 'portrait',
-            unit: 'mm',
-            format: [mmWidth, mmHeight],
-            encryption: {
-              userPassword: password,
-              ownerPassword: password,
-              userPermissions: ['print']
-            }
-          });
-        } else {
-          doc.addPage([mmWidth, mmHeight], mmWidth > mmHeight ? 'landscape' : 'portrait');
+  // Parçaları verilen genişliğe göre satırlara böler
+  wrap(runs, size, width) {
+    const lines = []; let line = [], lw = 0;
+    const push = () => { lines.push(line); line = []; lw = 0; };
+    for (const r of runs) {
+      if (r.br) { push(); continue; }
+      const f = this.font(r);
+      const tokens = r.text.split(/(\s+)/);
+      for (let tok of tokens) {
+        if (!tok) continue;
+        if (/^\s+$/.test(tok)) { if (line.length) { const w = f.widthOfTextAtSize(' ', size); line.push({ ...r, text: ' ', w }); lw += w; } continue; }
+        let w = f.widthOfTextAtSize(tok, size);
+        if (lw + w > width && line.length) { while (line.length && line[line.length - 1].text === ' ') lw -= line.pop().w; push(); }
+        while (w > width) { // çok uzun kelimeyi böl
+          let k = tok.length;
+          while (k > 1 && f.widthOfTextAtSize(tok.slice(0, k), size) > width) k--;
+          lines.push([{ ...r, text: tok.slice(0, k), w: f.widthOfTextAtSize(tok.slice(0, k), size) }]);
+          tok = tok.slice(k); w = f.widthOfTextAtSize(tok, size);
         }
-
-        doc.addImage(imgData, 'JPEG', 0, 0, mmWidth, mmHeight, undefined, 'MEDIUM');
+        line.push({ ...r, text: tok, w }); lw += w;
       }
-
-      updateProgress(90, 'PDF kaydediliyor...', '');
-      const blob = doc.output('blob');
-      showSuccessOverlay(blob, 'Sifreli_' + files[0].name,
-        `PDF şifrelendi (${totalPages} sayfa, ${formatFileSize(blob.size)}). Açmak için şifre gerekecektir.`);
-
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
     }
-  });
-}
+    if (line.length) push();
+    return lines;
+  }
 
-// --- PDF Decrypt ---
-function renderPdfDecrypt(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔑 Mevcut Şifre</label>
-      <input type="password" class="tool-input" id="pdfPassword" placeholder="PDF şifresini girin">
-    </div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Şifreli PDF'in şifresini kaldırır. Mevcut şifreyi bilmeniz gerekir.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="decryptBtn" disabled>🔓 Şifre Kaldır</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '🔓',
-    title: 'Şifreli PDF Seçin',
-    subtitle: 'Şifresini kaldırmak istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('decryptBtn').disabled = files.length === 0; }
-  });
-
-  $('decryptBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    const password = $('pdfPassword').value;
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(50, 'PDF şifresi kaldırılıyor...', '');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const pdfDoc = await PDFLib.PDFDocument.load(arrayBuf, {
-        ignoreEncryption: true,
-        password: password || undefined
-      });
-
-      const pdfBytes = await pdfDoc.save();
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      showSuccessOverlay(blob, 'Sifresiz.pdf', `Şifre kaldırıldı (${formatFileSize(blob.size)})`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
+  drawLines(lines, size, x, lineH, color) {
+    for (const line of lines) {
+      this.ensure(lineH);
+      this.y -= lineH;
+      let cx = x;
+      for (const seg of line) {
+        if (seg.text !== ' ') {
+          this.page.drawText(seg.text, { x: cx, y: this.y + lineH * 0.25, size, font: this.font(seg), color: color || PDFLib.rgb(0.1, 0.1, 0.1) });
+          if (seg.u) this.page.drawLine({ start: { x: cx, y: this.y + lineH * 0.25 - 1.5 }, end: { x: cx + seg.w, y: this.y + lineH * 0.25 - 1.5 }, thickness: 0.6, color: PDFLib.rgb(0.2, 0.2, 0.2) });
+        }
+        cx += seg.w;
+      }
     }
-  });
-}
+  }
 
-// --- PDF Rotate ---
-function renderPdfRotate(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔄 Döndürme Açısı</label>
-      <select class="tool-select" id="rotateAngle">
-        <option value="90">90° Saat Yönünde</option>
-        <option value="180">180°</option>
-        <option value="270">90° Saat Yönü Tersine</option>
-      </select>
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">📄 Sayfalar (boş bırakırsanız tümü döner)</label>
-      <input type="text" class="tool-input" id="rotatePages" placeholder="Örn: 1-3, 5 (boş = tüm sayfalar)">
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="rotateBtn" disabled>🔄 Döndür</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '🔄',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Döndürmek istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('rotateBtn').disabled = files.length === 0; }
-  });
-
-  $('rotateBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const angle = parseInt($('rotateAngle').value);
-    const pagesText = $('rotatePages').value.trim();
-
-    showProgress(true);
-    updateProgress(30, 'PDF döndürülüyor...', '');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const pdfDoc = await PDFLib.PDFDocument.load(arrayBuf);
-      const pages = pdfDoc.getPages();
-
-      let pageIndices;
-      if (pagesText) {
-        pageIndices = parsePageRange(pagesText, pages.length);
+  async paragraph(node, { size = 11, bold = false, indent = 0, prefix = '', before = 0, after = 6 }) {
+    const runs = this.collectRuns(node.childNodes, bold ? { b: true } : {});
+    const textRuns = [], imgs = [];
+    for (const r of runs) (r.img ? imgs : textRuns).push(r);
+    const hasText = textRuns.some(r => r.br || r.text.trim());
+    if (hasText) {
+      this.y -= before;
+      const lineH = size * 1.4;
+      const x = this.M + indent;
+      let lines;
+      if (prefix) {
+        const pw = this.fonts.r.widthOfTextAtSize(prefix + ' ', size);
+        lines = this.wrap(textRuns, size, this.contentW - indent - pw);
+        this.ensure(lineH);
+        this.page.drawText(prefix, { x, y: this.y - lineH + lineH * 0.25, size, font: this.fonts.r, color: PDFLib.rgb(0.1, 0.1, 0.1) });
+        this.drawLines(lines, size, x + pw, lineH);
       } else {
-        pageIndices = pages.map((_, i) => i);
+        lines = this.wrap(textRuns, size, this.contentW - indent);
+        this.drawLines(lines, size, x, lineH);
       }
-
-      for (const idx of pageIndices) {
-        if (idx < pages.length) {
-          const page = pages[idx];
-          const currentRotation = page.getRotation().angle;
-          page.setRotation(PDFLib.degrees(currentRotation + angle));
-        }
-      }
-
-      updateProgress(90, 'Kaydediliyor...', '');
-      const pdfBytes = await pdfDoc.save();
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      showSuccessOverlay(blob, 'Dondurulmus.pdf', `${pageIndices.length} sayfa ${angle}° döndürüldü`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
+      this.y -= after;
+    } else if (!imgs.length) {
+      this.y -= size * 0.8; // boş paragraf = boşluk
     }
+    for (const im of imgs) await this.image(im.img);
+  }
+
+  async image(src) {
+    if (!src || !src.startsWith('data:')) return;
+    try {
+      let embedded;
+      if (/^data:image\/png/i.test(src)) embedded = await this.doc.embedPng(src);
+      else if (/^data:image\/jpe?g/i.test(src)) embedded = await this.doc.embedJpg(src);
+      else { // gif/bmp/tiff vb. → PNG'ye çevir
+        const img = await loadImage(src);
+        const c = makeCanvas(img.naturalWidth, img.naturalHeight); c.getContext('2d').drawImage(img, 0, 0);
+        embedded = await this.doc.embedPng(await (await canvasToBlob(c)).arrayBuffer());
+      }
+      let w = embedded.width * 0.75, h = embedded.height * 0.75; // px → pt
+      const maxH = this.H - 2 * this.M;
+      const s = Math.min(1, this.contentW / w, maxH / h);
+      w *= s; h *= s;
+      this.ensure(h + 6);
+      this.y -= h;
+      this.page.drawImage(embedded, { x: this.M, y: this.y, width: w, height: h });
+      this.y -= 8;
+    } catch (e) { console.warn('Resim atlandı', e); }
+  }
+
+  async table(node) {
+    const rows = Array.from(node.querySelectorAll(':scope > tbody > tr, :scope > thead > tr, :scope > tr'));
+    if (!rows.length) return;
+    const cols = Math.max(...rows.map(r => r.children.length));
+    const size = 9.5, lineH = size * 1.35, pad = 4;
+    // Sütun genişliği: içerik uzunluğuna göre, en az %8
+    const weights = new Array(cols).fill(1);
+    rows.forEach(r => Array.from(r.children).forEach((c, i) => { weights[i] = Math.max(weights[i], Math.min(40, c.textContent.length)); }));
+    const total = weights.reduce((a, b) => a + b, 0);
+    const widths = weights.map(w => Math.max(this.contentW * 0.08, this.contentW * w / total));
+    const scale = this.contentW / widths.reduce((a, b) => a + b, 0);
+    for (let i = 0; i < widths.length; i++) widths[i] *= scale;
+    this.y -= 4;
+    for (const row of rows) {
+      const cells = Array.from(row.children);
+      const cellLines = cells.map((c, i) => {
+        const isTh = c.tagName.toLowerCase() === 'th';
+        const runs = [];
+        Array.from(c.childNodes).forEach((n, k) => {
+          if (k > 0 && n.nodeType === 1 && /^(p|div|ul|ol)$/i.test(n.tagName)) runs.push({ br: true });
+          runs.push(...this.collectRuns([n], isTh ? { b: true } : {}).filter(r => !r.img));
+        });
+        return this.wrap(runs, size, widths[i] - 2 * pad);
+      });
+      const rowH = Math.max(lineH, ...cellLines.map(l => l.length * lineH)) + 2 * pad;
+      this.ensure(rowH);
+      const top = this.y;
+      let x = this.M;
+      cells.forEach((c, i) => {
+        this.page.drawRectangle({ x, y: top - rowH, width: widths[i], height: rowH, borderColor: PDFLib.rgb(0.55, 0.55, 0.55), borderWidth: 0.6 });
+        let ly = top - pad;
+        for (const line of cellLines[i]) {
+          ly -= lineH;
+          if (ly < this.M - lineH) break;
+          let cx = x + pad;
+          for (const seg of line) {
+            if (seg.text !== ' ') this.page.drawText(seg.text, { x: cx, y: ly + lineH * 0.25, size, font: this.font(seg), color: PDFLib.rgb(0.1, 0.1, 0.1) });
+            cx += seg.w;
+          }
+        }
+        x += widths[i];
+      });
+      this.y = top - rowH;
+    }
+    this.y -= 10;
+  }
+
+  async list(node, depth) {
+    const ordered = node.tagName.toLowerCase() === 'ol';
+    let n = 1;
+    for (const li of Array.from(node.children)) {
+      if (li.tagName.toLowerCase() !== 'li') continue;
+      const inline = document.createElement('span');
+      const nested = [];
+      for (const ch of Array.from(li.childNodes)) {
+        if (ch.nodeType === 1 && /^(ul|ol)$/i.test(ch.tagName)) nested.push(ch);
+        else inline.appendChild(ch.cloneNode(true));
+      }
+      await this.paragraph(inline, { indent: 14 + depth * 18, prefix: ordered ? `${n++}.` : (depth % 2 ? '◦' : '•'), after: 3 });
+      for (const ns of nested) await this.list(ns, depth + 1);
+    }
+    this.y -= 4;
+  }
+
+  async renderBlocks(nodes, depth) {
+    const H = { h1: 20, h2: 16, h3: 14, h4: 12.5, h5: 12, h6: 11 };
+    for (const n of Array.from(nodes)) {
+      if (n.nodeType === 3) { if (n.textContent.trim()) { const p = document.createElement('p'); p.textContent = n.textContent; await this.paragraph(p, {}); } continue; }
+      if (n.nodeType !== 1) continue;
+      const tag = n.tagName.toLowerCase();
+      if (!this.page) this.newPage();
+      if (tag === 'h1' && n.classList.contains('title')) await this.paragraph(n, { size: 26, bold: true, after: 14 });
+      else if (H[tag]) await this.paragraph(n, { size: H[tag], bold: true, before: H[tag] * 0.5, after: H[tag] * 0.35 });
+      else if (tag === 'p') await this.paragraph(n, {});
+      else if (tag === 'ul' || tag === 'ol') await this.list(n, depth);
+      else if (tag === 'table') await this.table(n);
+      else if (tag === 'img') await this.image(n.getAttribute('src'));
+      else if (tag === 'blockquote') await this.paragraph(n, { indent: 24 });
+      else await this.renderBlocks(n.childNodes, depth);
+    }
+  }
+}
+
+// ─── Resim → PDF ────────────────────────────────────────
+function renderImgToPdf(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'convertBtn', button: '⚡ PDF Oluştur',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">📄 Sayfa Boyutu</label>
+        <select class="tool-select" id="imgPdfPage">
+          <option value="fit">Resim boyutunda (kenar boşluksuz)</option>
+          <option value="a4">A4 (kenar boşluklu, yazdırmaya uygun)</option>
+        </select>
+      </div>`,
+    info: 'Seçtiğiniz resimler sırasıyla <strong>tek bir PDF</strong> dosyasında birleştirilir. Her resim ayrı bir sayfa olur. Telefon fotoğraflarının yönü otomatik düzeltilir.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: true, icon: '🖼️', title: 'Resim Ekle',
+    subtitle: 'PDF\'e dönüştürmek istediğiniz resimleri seçin', formats: ['JPG', 'PNG', 'WEBP', 'BMP', 'GIF'],
+    onFiles: files => { $('convertBtn').disabled = !files.length; }
+  });
+  $('convertBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (!files.length) return;
+    const mode = $('imgPdfPage').value;
+    runTask('PDF oluşturuluyor...', async () => {
+      await loadLib('pdflib');
+      const doc = await PDFLib.PDFDocument.create();
+      for (let i = 0; i < files.length; i++) {
+        updateProgress(5 + (i / files.length) * 85, `Resim işleniyor (${i + 1}/${files.length})`, files[i].name);
+        const bmp = await decodeImage(files[i]);
+        const isPng = /png|gif/i.test(files[i].type);
+        const c = makeCanvas(bmp.width, bmp.height);
+        const ctx = c.getContext('2d');
+        if (!isPng) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
+        ctx.drawImage(bmp, 0, 0);
+        const bytes = await (await canvasToBlob(c, isPng ? 'image/png' : 'image/jpeg', 0.92)).arrayBuffer();
+        const img = isPng ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
+        if (mode === 'a4') {
+          const landscape = img.width > img.height;
+          const [pw, ph] = landscape ? [841.89, 595.28] : [595.28, 841.89];
+          const m = 28, s = Math.min((pw - 2 * m) / img.width, (ph - 2 * m) / img.height);
+          const page = doc.addPage([pw, ph]);
+          page.drawImage(img, { x: (pw - img.width * s) / 2, y: (ph - img.height * s) / 2, width: img.width * s, height: img.height * s });
+        } else {
+          // 1 px = 0,75 pt; çok büyük resimler en fazla ~A3 boyutuna ölçeklenir
+          const s = Math.min(0.75, 1190 / Math.max(img.width, img.height));
+          const page = doc.addPage([img.width * s, img.height * s]);
+          page.drawImage(img, { x: 0, y: 0, width: img.width * s, height: img.height * s });
+        }
+        if (bmp.close) bmp.close();
+      }
+      await savePdf(doc, files.length === 1 ? baseName(files[0].name) + '.pdf' : 'Resimler.pdf', `${files.length} resim → PDF`);
+    });
   });
 }
 
-// --- PDF Delete Pages ---
-function renderPdfDeletePages(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" id="deleteOptions" style="display:none;margin-top:1rem;">
-      <label class="tool-label">🗑️ Silinecek Sayfalar</label>
-      <input type="text" class="tool-input" id="deletePages" placeholder="Örn: 2, 4-6">
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-danger" id="deleteBtn" disabled>🗑️ Sayfaları Sil</button>
-    </div>`;
+// ─── PDF Birleştirme ────────────────────────────────────
+function renderPdfMerge(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'mergeBtn', button: '⚡ PDF\'leri Birleştir',
+    info: 'Birden fazla PDF dosyasını seçin ve hepsini tek bir PDF\'te birleştirin. Dosyalar seçim sırasına göre birleştirilir (kutucuklardaki numaralar sırayı gösterir).',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: true, icon: '📎', title: 'PDF Dosyalarını Seçin',
+    subtitle: 'Birleştirmek istediğiniz PDF\'leri seçin', formats: ['PDF'],
+    onFiles: files => { $('mergeBtn').disabled = files.length < 2; }
+  });
+  $('mergeBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (files.length < 2) return;
+    runTask('PDF\'ler birleştiriliyor...', async () => {
+      await loadLib('pdflib');
+      const merged = await PDFLib.PDFDocument.create();
+      for (let i = 0; i < files.length; i++) {
+        updateProgress(5 + (i / files.length) * 85, `Birleştiriliyor (${i + 1}/${files.length})`, files[i].name);
+        let src;
+        try { src = await loadPdfDoc(files[i]); }
+        catch (e) { throw new Error(`${files[i].name}: ${friendlyError(e)}`); }
+        const pages = await merged.copyPages(src, src.getPageIndices());
+        pages.forEach(p => merged.addPage(p));
+      }
+      await savePdf(merged, 'Birlestirilmis.pdf', `${files.length} PDF birleştirildi, toplam ${merged.getPageCount()} sayfa`);
+    });
+  });
+}
 
+// ─── PDF Bölme ──────────────────────────────────────────
+function renderPdfSplit(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'splitBtn', button: '⚡ PDF\'i Böl',
+    inputs: `<div id="splitOptions" style="display:none;margin-top:1rem;">
+        <div class="tool-input-group">
+          <label class="tool-label">✂️ Bölme Şekli</label>
+          <select class="tool-select" id="splitMode">
+            <option value="range">Seçtiğim sayfaları tek PDF yap</option>
+            <option value="each">Her sayfayı ayrı PDF yap (ZIP)</option>
+            <option value="each-range">Seçtiğim sayfaları ayrı ayrı PDF yap (ZIP)</option>
+          </select>
+        </div>
+        <div class="tool-input-group" id="splitRangeGroup">
+          <label class="tool-label">Sayfa Aralığı (örn: 1-3, 5, 7-10)</label>
+          <input type="text" class="tool-input" id="splitRange" placeholder="1-3, 5, 7-10">
+        </div>
+      </div>`,
+    info: 'PDF\'ten istediğiniz sayfaları ayırın. Virgülle ayrılmış sayfa numaraları veya aralıklar yazın.',
+  });
   let pageCount = 0;
   const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '🗑️',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Sayfalarını silmek istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: async (files) => {
-      if (files.length > 0) {
-        try {
-          const buf = await readFileAsArrayBuffer(files[0]);
-          const pdf = await PDFLib.PDFDocument.load(buf);
-          pageCount = pdf.getPageCount();
-          $('deleteOptions').style.display = 'block';
-          $('deletePages').placeholder = `1-${pageCount} (toplam ${pageCount} sayfa)`;
-          $('deleteBtn').disabled = false;
-        } catch(e) { showToast('❌ PDF okunamadı', true); }
-      } else {
-        $('deleteOptions').style.display = 'none';
-        $('deleteBtn').disabled = true;
-      }
+    accept: '.pdf,application/pdf', multiple: false, icon: '✂️', title: 'PDF Dosyası Seçin',
+    subtitle: 'Bölmek istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: async files => {
+      $('splitBtn').disabled = true; $('splitOptions').style.display = 'none';
+      if (!files.length) return;
+      try {
+        pageCount = (await loadPdfDoc(files[0])).getPageCount();
+        $('splitOptions').style.display = 'block';
+        $('splitRange').placeholder = `1-${pageCount} (toplam ${pageCount} sayfa)`;
+        $('splitBtn').disabled = false;
+      } catch (e) { showToast('❌ ' + friendlyError(e), true); }
     }
   });
-
-  $('deleteBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const deleteText = $('deletePages').value.trim();
-    if (!deleteText) { showToast('⚠️ Silinecek sayfaları girin', true); return; }
-
-    showProgress(true);
-    updateProgress(30, 'Sayfalar siliniyor...', '');
-
-    try {
-      const deleteIndices = parsePageRange(deleteText, pageCount);
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const pdfDoc = await PDFLib.PDFDocument.load(arrayBuf);
-
-      // Delete pages in reverse order
-      const sorted = [...deleteIndices].sort((a, b) => b - a);
-      for (const idx of sorted) {
-        if (idx < pdfDoc.getPageCount()) {
-          pdfDoc.removePage(idx);
-        }
-      }
-
-      updateProgress(90, 'Kaydediliyor...', '');
-      const pdfBytes = await pdfDoc.save();
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      showSuccessOverlay(blob, 'Duzenlenmis.pdf',
-        `${deleteIndices.length} sayfa silindi, ${pdfDoc.getPageCount()} sayfa kaldı`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-// --- PDF Watermark ---
-function renderPdfWatermark(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">💧 Filigran Metni</label>
-      <input type="text" class="tool-input" id="watermarkText" placeholder="Örn: GİZLİ, TASLAK, Şirket Adı">
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">Saydamlık</label>
-      <div class="tool-range-container">
-        <input type="range" class="tool-range" id="watermarkOpacity" min="5" max="50" value="15">
-        <span class="tool-range-value" id="watermarkOpacityVal">15%</span>
-      </div>
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">Yazı Boyutu</label>
-      <div class="tool-range-container">
-        <input type="range" class="tool-range" id="watermarkSize" min="20" max="100" value="50">
-        <span class="tool-range-value" id="watermarkSizeVal">50</span>
-      </div>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="watermarkBtn" disabled>💧 Filigran Ekle</button>
-    </div>`;
-
-  $('watermarkOpacity').addEventListener('input', e => {
-    $('watermarkOpacityVal').textContent = e.target.value + '%';
-  });
-  $('watermarkSize').addEventListener('input', e => {
-    $('watermarkSizeVal').textContent = e.target.value;
-  });
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '💧',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Filigran eklemek istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('watermarkBtn').disabled = files.length === 0; }
-  });
-
-  $('watermarkBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    const text = $('watermarkText').value.trim();
-    if (files.length === 0) return;
-    if (!text) { showToast('⚠️ Filigran metni girin', true); return; }
-
-    const opacity = parseInt($('watermarkOpacity').value) / 100;
-    const fontSize = parseInt($('watermarkSize').value);
-
-    showProgress(true);
-    updateProgress(30, 'Filigran ekleniyor...', '');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-      const pdfDoc = await PDFLib.PDFDocument.load(arrayBuf);
-      const pages = pdfDoc.getPages();
-      const font = await pdfDoc.embedFont(PDFLib.StandardFonts.Helvetica);
-
-      for (let i = 0; i < pages.length; i++) {
-        updateProgress(30 + (i / pages.length) * 60, `Sayfa ${i + 1}/${pages.length}`, '');
-        const page = pages[i];
-        const { width, height } = page.getSize();
-
-        page.drawText(text, {
-          x: width / 2 - (font.widthOfTextAtSize(text, fontSize) / 2),
-          y: height / 2,
-          size: fontSize,
-          font: font,
-          color: PDFLib.rgb(0.7, 0.7, 0.7),
-          opacity: opacity,
-          rotate: PDFLib.degrees(-45),
-        });
-      }
-
-      updateProgress(95, 'Kaydediliyor...', '');
-      const pdfBytes = await pdfDoc.save();
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      showSuccessOverlay(blob, 'Filigranli.pdf', `${pages.length} sayfaya filigran eklendi`);
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-// --- PDF OCR ---
-function renderPdfOcr(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>PDF'ten metin çıkarma işlemi. pdf.js kullanılarak tüm sayfalardan metin çıkarılır ve gösterilir.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="ocrBtn" disabled>🔍 Metin Çıkar</button>
-    </div>
-    <div id="ocrResult"></div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: '.pdf',
-    multiple: false,
-    icon: '🔍',
-    title: 'PDF Dosyası Seçin',
-    subtitle: 'Metin çıkarmak istediğiniz PDF\'i seçin',
-    formats: ['PDF'],
-    onFiles: (files) => { $('ocrBtn').disabled = files.length === 0; }
-  });
-
-  $('ocrBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(10, 'Metin çıkarılıyor...', 'pdf.js ile işleniyor');
-
-    try {
-      const arrayBuf = await readFileAsArrayBuffer(files[0]);
-
-      // Use pdf.js for text extraction
-      const loadingTask = pdfjsLib.getDocument({ data: arrayBuf });
-      const pdf = await loadingTask.promise;
-      const totalPages = pdf.numPages;
-      let allText = '';
-      let totalWords = 0;
-      let totalChars = 0;
-
-      for (let i = 1; i <= totalPages; i++) {
-        updateProgress(10 + (i / totalPages) * 80, `Sayfa ${i}/${totalPages}`, 'Metin çıkarılıyor');
-
-        const page = await pdf.getPage(i);
-        const textContent = await page.getTextContent();
-
-        // Better text reconstruction with proper line breaks
-        let lastY = null;
-        let pageText = '';
-        for (const item of textContent.items) {
-          if (lastY !== null && Math.abs(item.transform[5] - lastY) > 5) {
-            pageText += '\n';
-          }
-          pageText += item.str;
-          lastY = item.transform[5];
-        }
-
-        pageText = pageText.trim();
-        if (pageText) {
-          allText += `--- Sayfa ${i} ---\n${pageText}\n\n`;
-          const words = pageText.split(/\s+/).filter(w => w.length > 0);
-          totalWords += words.length;
-          totalChars += pageText.length;
-        }
-      }
-
-      showProgress(false);
-
-      const resultDiv = $('ocrResult');
-
-      if (!allText.trim()) {
-        resultDiv.innerHTML = `
-          <div class="info-card warning">
-            <span class="info-icon">⚠️</span>
-            <p>Bu PDF'te metin katmanı bulunamadı. PDF görsel tabanlı olabilir (taranmış belge).</p>
-          </div>`;
+  $('splitMode').addEventListener('change', () => { $('splitRangeGroup').style.display = $('splitMode').value === 'each' ? 'none' : 'block'; });
+  $('splitBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const mode = $('splitMode').value;
+    runTask('PDF bölünüyor...', async () => {
+      const indices = mode === 'each' ? [...Array(pageCount).keys()] : parsePageRange($('splitRange').value, pageCount);
+      const src = await loadPdfDoc(file);
+      const name = baseName(file.name);
+      if (mode === 'range') {
+        const out = await PDFLib.PDFDocument.create();
+        (await out.copyPages(src, indices)).forEach(p => out.addPage(p));
+        await savePdf(out, `${name}_sayfalar.pdf`, `${indices.length} sayfa ayrıldı`);
         return;
       }
+      const outputs = [];
+      for (let k = 0; k < indices.length; k++) {
+        updateProgress(5 + (k / indices.length) * 85, `Sayfa ${indices[k] + 1} ayrılıyor`, '');
+        const out = await PDFLib.PDFDocument.create();
+        const [p] = await out.copyPages(src, [indices[k]]); out.addPage(p);
+        outputs.push({ name: `${name}_sayfa${indices[k] + 1}.pdf`, blob: new Blob([await out.save()], { type: 'application/pdf' }) });
+      }
+      await deliverOutputs(outputs, `${name}_sayfalar.zip`, `${outputs.length} sayfa ayrı PDF olarak hazır`);
+    });
+  });
+}
 
-      resultDiv.innerHTML = `
+// ─── PDF Sıkıştırma ─────────────────────────────────────
+// Metni ve vektörleri koruyarak PDF içindeki resimleri yeniden sıkıştırır.
+function renderPdfCompress(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'compressBtn', button: '⚡ PDF\'i Sıkıştır',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">📦 Sıkıştırma Seviyesi</label>
+        <select class="tool-select" id="pdfCompressLevel">
+          <option value="low">Hafif (en iyi kalite)</option>
+          <option value="medium" selected>Orta (önerilen)</option>
+          <option value="high">Güçlü (en küçük dosya)</option>
+        </select>
+      </div>`,
+    info: 'PDF içindeki resimler yeniden sıkıştırılır ve gereksiz büyük olanlar küçültülür. <strong>Metinler seçilebilir kalır.</strong> Taranmış belgelerde ve fotoğraflı PDF\'lerde büyük kazanç sağlar.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: false, icon: '📦', title: 'PDF Dosyası Seçin',
+    subtitle: 'Sıkıştırmak istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: files => { $('compressBtn').disabled = !files.length; }
+  });
+  $('compressBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const level = { low: { q: 0.82, max: 2400 }, medium: { q: 0.68, max: 1800 }, high: { q: 0.5, max: 1300 } }[$('pdfCompressLevel').value];
+    runTask('PDF sıkıştırılıyor...', async () => {
+      const doc = await loadPdfDoc(file);
+      const stats = await compressPdfImages(doc, level);
+      updateProgress(90, 'Kaydediliyor...', '');
+      const bytes = await doc.save({ useObjectStreams: true });
+      let blob = new Blob([bytes], { type: 'application/pdf' });
+      const orig = file.size;
+      if (blob.size >= orig) {
+        blob = file;
+        showSuccessOverlay(blob, baseName(file.name) + '_sikistirilmis.pdf', `Bu PDF zaten optimize edilmiş, daha fazla küçültülemedi (${formatFileSize(orig)}).`);
+        return;
+      }
+      const pct = ((orig - blob.size) / orig * 100).toFixed(0);
+      showSuccessOverlay(blob, baseName(file.name) + '_sikistirilmis.pdf',
+        `${formatFileSize(orig)} → ${formatFileSize(blob.size)} (%${pct} küçüldü, ${stats.done} resim yeniden sıkıştırıldı)`);
+    });
+  });
+}
+
+async function inflateBytes(bytes) {
+  const ds = new DecompressionStream('deflate');
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+// PNG tahmin (predictor) filtrelerini geri alır
+function unpredictPng(data, w, colors, bpc = 8) {
+  const bpp = Math.max(1, colors * bpc / 8), rowLen = Math.ceil(w * colors * bpc / 8);
+  const rows = Math.floor(data.length / (rowLen + 1));
+  const out = new Uint8Array(rows * rowLen);
+  for (let r = 0; r < rows; r++) {
+    const ft = data[r * (rowLen + 1)], src = r * (rowLen + 1) + 1, dst = r * rowLen, prev = dst - rowLen;
+    for (let i = 0; i < rowLen; i++) {
+      const x = data[src + i], a = i >= bpp ? out[dst + i - bpp] : 0, b = r ? out[prev + i] : 0, c = r && i >= bpp ? out[prev + i - bpp] : 0;
+      let v;
+      if (ft === 1) v = x + a; else if (ft === 2) v = x + b; else if (ft === 3) v = x + ((a + b) >> 1);
+      else if (ft === 4) { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); v = x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c); }
+      else v = x;
+      out[dst + i] = v & 255;
+    }
+  }
+  return out;
+}
+
+async function compressPdfImages(doc, { q, max }) {
+  const { PDFName, PDFRawStream, PDFArray, PDFNumber, PDFDict, PDFRef } = PDFLib;
+  const ctx = doc.context;
+  const objs = ctx.enumerateIndirectObjects();
+  const lookup = v => (v instanceof PDFRef ? ctx.lookup(v) : v);
+  let done = 0, total = 0;
+  const images = objs.filter(([, o]) => o instanceof PDFRawStream && lookup(o.dict.get(PDFName.of('Subtype'))) === PDFName.of('Image'));
+  for (let k = 0; k < images.length; k++) {
+    const [ref, obj] = images[k];
+    updateProgress(10 + (k / Math.max(1, images.length)) * 75, `Resimler sıkıştırılıyor (${k + 1}/${images.length})`, '');
+    try {
+      const d = obj.dict;
+      const get = n => lookup(d.get(PDFName.of(n)));
+      if (get('ImageMask')) continue;
+      const w = get('Width')?.asNumber?.() ?? get('Width')?.numberValue, h = get('Height')?.asNumber?.() ?? get('Height')?.numberValue;
+      if (!w || !h || w * h < 40000) continue; // küçük simgeler kalsın
+      let filter = get('Filter');
+      if (filter instanceof PDFArray) { if (filter.size() !== 1) continue; filter = lookup(filter.get(0)); }
+      let cs = get('ColorSpace');
+      let colors = 0;
+      if (cs === PDFName.of('DeviceRGB')) colors = 3;
+      else if (cs === PDFName.of('DeviceGray')) colors = 1;
+      else if (cs instanceof PDFArray && lookup(cs.get(0)) === PDFName.of('ICCBased')) {
+        const icc = lookup(cs.get(1)); const nn = icc?.dict?.get(PDFName.of('N')); colors = nn ? (nn.asNumber?.() ?? nn.numberValue) : 0;
+      }
+      if (colors !== 1 && colors !== 3) continue; // CMYK/indeksli renkler olduğu gibi kalır
+      if (get('Decode')) continue;
+      total++;
+      const raw = obj.contents;
+      let bitmap;
+      if (filter === PDFName.of('DCTDecode')) {
+        bitmap = await createImageBitmap(new Blob([raw], { type: 'image/jpeg' }));
+      } else if (filter === PDFName.of('FlateDecode')) {
+        const bpc = get('BitsPerComponent'); if ((bpc?.asNumber?.() ?? bpc?.numberValue) !== 8) continue;
+        let data = await inflateBytes(raw);
+        const parms = get('DecodeParms');
+        const pred = parms instanceof PDFDict ? lookup(parms.get(PDFName.of('Predictor'))) : null;
+        const pv = pred ? (pred.asNumber?.() ?? pred.numberValue) : 1;
+        if (pv >= 10) data = unpredictPng(data, w, colors);
+        else if (pv !== 1) continue;
+        if (data.length < w * h * colors) continue;
+        const id = new ImageData(w, h);
+        for (let i = 0, j = 0; i < w * h; i++, j += colors) {
+          const o = i * 4;
+          if (colors === 3) { id.data[o] = data[j]; id.data[o + 1] = data[j + 1]; id.data[o + 2] = data[j + 2]; }
+          else { id.data[o] = id.data[o + 1] = id.data[o + 2] = data[j]; }
+          id.data[o + 3] = 255;
+        }
+        bitmap = await createImageBitmap(id);
+      } else continue;
+      const s = Math.min(1, max / Math.max(w, h));
+      const c = makeCanvas(w * s, h * s);
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(bitmap, 0, 0, c.width, c.height);
+      bitmap.close && bitmap.close();
+      const jpg = new Uint8Array(await (await canvasToBlob(c, 'image/jpeg', q)).arrayBuffer());
+      if (jpg.length >= raw.length * 0.95) continue;
+      const nd = { Type: 'XObject', Subtype: 'Image', Width: c.width, Height: c.height, ColorSpace: 'DeviceRGB', BitsPerComponent: 8, Filter: 'DCTDecode' };
+      const stream = ctx.stream(jpg, nd);
+      const smask = d.get(PDFName.of('SMask')); if (smask) stream.dict.set(PDFName.of('SMask'), smask);
+      const intent = d.get(PDFName.of('Intent')); if (intent) stream.dict.set(PDFName.of('Intent'), intent);
+      ctx.assign(ref, stream);
+      done++;
+    } catch (e) { console.warn('Resim atlandı', e); }
+  }
+  return { done, total };
+}
+
+// ─── PDF Şifreleme (AES-256, metin korunur) ─────────────
+function renderPdfEncrypt(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'encryptBtn', button: '🔒 Şifrele',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔑 Şifre Belirleyin</label>
+        <input type="password" class="tool-input" id="pdfPassword" placeholder="PDF şifresi girin" autocomplete="new-password">
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">🔑 Şifre Tekrar</label>
+        <input type="password" class="tool-input" id="pdfPassword2" placeholder="Şifreyi tekrar girin" autocomplete="new-password">
+      </div>`,
+    info: 'PDF\'e <strong>AES-256</strong> şifre eklenir; açılırken bu şifre istenir. Metinler, bağlantılar ve kalite aynen korunur. İşlem tamamen tarayıcıda yapılır.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: false, icon: '🔒', title: 'PDF Dosyası Seçin',
+    subtitle: 'Şifrelemek istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: files => { $('encryptBtn').disabled = !files.length; }
+  });
+  $('encryptBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    const pw = $('pdfPassword').value, pw2 = $('pdfPassword2').value;
+    if (!file) return;
+    if (!pw) return showToast('⚠️ Lütfen şifre girin', true);
+    if (pw2 && pw !== pw2) return showToast('⚠️ Şifreler aynı değil', true);
+    runTask('PDF şifreleniyor...', async () => {
+      const doc = await loadPdfDoc(file);
+      doc.encrypt({ userPassword: pw, ownerPassword: pw, permissions: { printing: 'highResolution', modifying: true, copying: true, annotating: true, fillingForms: true, contentAccessibility: true, documentAssembly: true } });
+      await savePdf(doc, baseName(file.name) + '_sifreli.pdf', `PDF şifrelendi (${doc.getPageCount()} sayfa). Açmak için şifre gerekecek`);
+    });
+  });
+}
+
+// ─── PDF Şifre Kaldırma ─────────────────────────────────
+function renderPdfDecrypt(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'decryptBtn', button: '🔓 Şifre Kaldır',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔑 Mevcut Şifre</label>
+        <input type="password" class="tool-input" id="pdfPassword" placeholder="PDF şifresini girin" autocomplete="current-password">
+      </div>`,
+    info: 'Şifreli PDF\'in şifresini kaldırır; yeni PDF şifre sormadan açılır. Mevcut şifreyi bilmeniz gerekir.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: false, icon: '🔓', title: 'Şifreli PDF Seçin',
+    subtitle: 'Şifresini kaldırmak istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: files => { $('decryptBtn').disabled = !files.length; }
+  });
+  $('decryptBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const pw = $('pdfPassword').value;
+    runTask('Şifre kaldırılıyor...', async () => {
+      await loadLib('pdflib');
+      const buf = await file.arrayBuffer();
+      const probe = await PDFLib.PDFDocument.load(buf, { ignoreEncryption: true });
+      if (!probe.isEncrypted) throw new Error('Bu PDF zaten şifresiz.');
+      let doc;
+      try { doc = await PDFLib.PDFDocument.load(buf, { password: pw }); }
+      catch (e) { throw new Error(pw ? 'Şifre yanlış.' : 'Bu PDF için şifre gerekli.'); }
+      await savePdf(doc, baseName(file.name) + '_sifresiz.pdf', `Şifre kaldırıldı (${doc.getPageCount()} sayfa)`);
+    });
+  });
+}
+
+// ─── PDF Döndürme ───────────────────────────────────────
+function renderPdfRotate(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'rotateBtn', button: '🔄 Döndür',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔄 Döndürme Açısı</label>
+        <select class="tool-select" id="rotateAngle">
+          <option value="90">90° Saat Yönünde</option>
+          <option value="180">180°</option>
+          <option value="270">90° Saat Yönü Tersine</option>
+        </select>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">📄 Sayfalar (boş bırakırsanız tümü döner)</label>
+        <input type="text" class="tool-input" id="rotatePages" placeholder="Örn: 1-3, 5 (boş = tüm sayfalar)">
+      </div>`,
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: false, icon: '🔄', title: 'PDF Dosyası Seçin',
+    subtitle: 'Döndürmek istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: files => { $('rotateBtn').disabled = !files.length; }
+  });
+  $('rotateBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const angle = parseInt($('rotateAngle').value), txt = $('rotatePages').value.trim();
+    runTask('PDF döndürülüyor...', async () => {
+      const doc = await loadPdfDoc(file);
+      const pages = doc.getPages();
+      const idx = txt ? parsePageRange(txt, pages.length) : pages.map((_, i) => i);
+      for (const i of idx) pages[i].setRotation(PDFLib.degrees((pages[i].getRotation().angle + angle) % 360));
+      await savePdf(doc, baseName(file.name) + '_dondurulmus.pdf', `${idx.length} sayfa ${angle}° döndürüldü`);
+    });
+  });
+}
+
+// ─── PDF Sayfa Silme ────────────────────────────────────
+function renderPdfDeletePages(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'deleteBtn', button: '🗑️ Sayfaları Sil', btnClass: 'tool-btn-danger',
+    inputs: `<div class="tool-input-group" id="deleteOptions" style="display:none;margin-top:1rem;">
+        <label class="tool-label">🗑️ Silinecek Sayfalar</label>
+        <input type="text" class="tool-input" id="deletePages" placeholder="Örn: 2, 4-6">
+      </div>`,
+  });
+  let pageCount = 0;
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: false, icon: '🗑️', title: 'PDF Dosyası Seçin',
+    subtitle: 'Sayfalarını silmek istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: async files => {
+      $('deleteBtn').disabled = true; $('deleteOptions').style.display = 'none';
+      if (!files.length) return;
+      try {
+        pageCount = (await loadPdfDoc(files[0])).getPageCount();
+        $('deleteOptions').style.display = 'block';
+        $('deletePages').placeholder = `Örn: 2, 4-6 (toplam ${pageCount} sayfa)`;
+        $('deleteBtn').disabled = false;
+      } catch (e) { showToast('❌ ' + friendlyError(e), true); }
+    }
+  });
+  $('deleteBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    runTask('Sayfalar siliniyor...', async () => {
+      const del = parsePageRange($('deletePages').value, pageCount);
+      if (del.length >= pageCount) throw new Error('Tüm sayfalar silinemez; en az bir sayfa kalmalı.');
+      const doc = await loadPdfDoc(file);
+      for (const i of [...del].sort((a, b) => b - a)) doc.removePage(i);
+      await savePdf(doc, baseName(file.name) + '_duzenlenmis.pdf', `${del.length} sayfa silindi, ${doc.getPageCount()} sayfa kaldı`);
+    });
+  });
+}
+
+// ─── PDF Filigran (Türkçe karakter destekli) ────────────
+function renderPdfWatermark(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'watermarkBtn', button: '💧 Filigran Ekle',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">💧 Filigran Metni</label>
+        <input type="text" class="tool-input" id="watermarkText" placeholder="Örn: GİZLİ, TASLAK, Şirket Adı">
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">Yerleşim</label>
+        <select class="tool-select" id="watermarkLayout">
+          <option value="center">Ortada, çapraz</option>
+          <option value="tile">Tüm sayfaya tekrarlı</option>
+        </select>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">Renk</label>
+        <select class="tool-select" id="watermarkColor">
+          <option value="0.5,0.5,0.5">Gri</option>
+          <option value="0.85,0.1,0.1">Kırmızı</option>
+          <option value="0.1,0.3,0.85">Mavi</option>
+        </select>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">Saydamlık</label>
+        <div class="tool-range-container">
+          <input type="range" class="tool-range" id="watermarkOpacity" min="5" max="60" value="20">
+          <span class="tool-range-value" id="watermarkOpacityVal">20%</span>
+        </div>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">Yazı Boyutu</label>
+        <div class="tool-range-container">
+          <input type="range" class="tool-range" id="watermarkSize" min="20" max="120" value="60">
+          <span class="tool-range-value" id="watermarkSizeVal">60</span>
+        </div>
+      </div>`,
+  });
+  $('watermarkOpacity').addEventListener('input', e => { $('watermarkOpacityVal').textContent = e.target.value + '%'; });
+  $('watermarkSize').addEventListener('input', e => { $('watermarkSizeVal').textContent = e.target.value; });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf', multiple: false, icon: '💧', title: 'PDF Dosyası Seçin',
+    subtitle: 'Filigran eklemek istediğiniz PDF\'i seçin', formats: ['PDF'],
+    onFiles: files => { $('watermarkBtn').disabled = !files.length; }
+  });
+  $('watermarkBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    const text = $('watermarkText').value.trim();
+    if (!file) return;
+    if (!text) return showToast('⚠️ Filigran metni girin', true);
+    const opacity = parseInt($('watermarkOpacity').value) / 100;
+    const baseSize = parseInt($('watermarkSize').value);
+    const [r, g, b] = $('watermarkColor').value.split(',').map(Number);
+    const tile = $('watermarkLayout').value === 'tile';
+    runTask('Filigran ekleniyor...', async () => {
+      const doc = await loadPdfDoc(file);
+      const font = await embedUnicodeFont(doc, 'Bold');
+      const pages = doc.getPages();
+      const ang = 45 * Math.PI / 180, cos = Math.cos(ang), sin = Math.sin(ang);
+      pages.forEach((page, i) => {
+        updateProgress(20 + (i / pages.length) * 70, `Sayfa ${i + 1}/${pages.length}`, '');
+        const { width, height } = page.getSize();
+        let size = baseSize;
+        const diag = Math.hypot(width, height) * (tile ? 0.45 : 0.85);
+        while (font.widthOfTextAtSize(text, size) > diag && size > 8) size -= 2;
+        const tw = font.widthOfTextAtSize(text, size), th = size * 0.7;
+        const draw = (cx, cy) => page.drawText(text, {
+          x: cx - (tw / 2) * cos + (th / 2) * sin, y: cy - (tw / 2) * sin - (th / 2) * cos,
+          size, font, color: PDFLib.rgb(r, g, b), opacity, rotate: PDFLib.degrees(45),
+        });
+        if (tile) {
+          const stepX = tw * 0.9 + size * 2, stepY = size * 4;
+          for (let y = -height; y < height * 2; y += stepY) for (let x = -width; x < width * 2; x += stepX) {
+            const cx = x + (Math.round(y / stepY) % 2) * stepX / 2;
+            if (cx > -tw && cx < width + tw && y > -tw && y < height + tw) draw(cx, y);
+          }
+        } else draw(width / 2, height / 2);
+      });
+      await savePdf(doc, baseName(file.name) + '_filigranli.pdf', `${pages.length} sayfaya filigran eklendi`);
+    });
+  });
+}
+
+// ─── PDF / Resimden Metin Çekme (gerçek OCR destekli) ───
+let _ocrWorker = null;
+async function getOcrWorker(onLog) {
+  await loadLib('tesseract');
+  if (_ocrWorker) { _ocrWorker._log = onLog; return _ocrWorker; }
+  const abs = p => new URL(VENDOR + p, location.href).href;
+  const holder = { _log: onLog };
+  const worker = await Tesseract.createWorker('tur+eng', 1, {
+    workerPath: abs('tesseract/worker.min.js'),
+    corePath: abs('tesseract/'),
+    langPath: abs('tesseract/lang'),
+    gzip: true,
+    logger: m => holder._log && holder._log(m),
+  });
+  _ocrWorker = Object.assign(worker, holder);
+  return _ocrWorker;
+}
+
+function renderPdfOcr(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'ocrBtn', button: '🔍 Metin Çıkar',
+    info: 'PDF\'teki metin doğrudan çıkarılır. <strong>Taranmış belgeler ve fotoğraflar</strong> için Türkçe+İngilizce OCR (yazı tanıma) otomatik devreye girer. İlk OCR kullanımında ~6 MB dil verisi indirilir.',
+    extra: '<div id="ocrResult"></div>',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.pdf,application/pdf,image/*', multiple: false, icon: '🔍', title: 'PDF veya Resim Seçin',
+    subtitle: 'Metin çıkarmak istediğiniz PDF\'i ya da fotoğrafı seçin', formats: ['PDF', 'JPG', 'PNG'],
+    onFiles: files => { $('ocrBtn').disabled = !files.length; }
+  });
+  $('ocrBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    $('ocrResult').innerHTML = '';
+    runTask('Metin çıkarılıyor...', async () => {
+      const pagesText = [];
+      let ocrUsed = 0;
+      const ocrCanvas = async (canvas, label) => {
+        const w = await getOcrWorker(m => {
+          if (m.status === 'recognizing text') updateProgress(null, label, `Yazı tanınıyor %${Math.round(m.progress * 100)}`);
+          else if (/load|initializ/i.test(m.status)) updateProgress(null, 'OCR hazırlanıyor...', 'Dil verisi yükleniyor (ilk seferde biraz sürer)');
+        });
+        const { data } = await w.recognize(canvas);
+        ocrUsed++;
+        return (data.text || '').trim();
+      };
+      if (file.type.startsWith('image/')) {
+        const bmp = await decodeImage(file);
+        const c = makeCanvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0);
+        pagesText.push(await ocrCanvas(c, 'Resim okunuyor...'));
+      } else {
+        await loadLib('pdfjs');
+        let pdf;
+        try { pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise; }
+        catch (e) { throw new Error(/password/i.test(e.message) ? 'Bu PDF şifreli. Önce şifresini kaldırın.' : 'PDF okunamadı.'); }
+        for (let i = 1; i <= pdf.numPages; i++) {
+          updateProgress(5 + ((i - 1) / pdf.numPages) * 90, `Sayfa ${i}/${pdf.numPages}`, 'Metin çıkarılıyor');
+          const page = await pdf.getPage(i);
+          const tc = await page.getTextContent();
+          let lastY = null, txt = '';
+          for (const it of tc.items) {
+            if (lastY !== null && Math.abs(it.transform[5] - lastY) > 5) txt += '\n';
+            else if (txt && !txt.endsWith(' ') && it.str && !it.str.startsWith(' ') && lastY !== null) txt += it.hasEOL ? '\n' : '';
+            txt += it.str; lastY = it.transform[5];
+            if (it.hasEOL) { txt += '\n'; lastY = null; }
+          }
+          txt = txt.replace(/\n{3,}/g, '\n\n').trim();
+          if (txt.replace(/\s/g, '').length < 15) { // metin katmanı yok → OCR
+            const vp = page.getViewport({ scale: 2 });
+            const c = makeCanvas(vp.width, vp.height);
+            const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+            await page.render({ canvasContext: g, viewport: vp }).promise;
+            txt = await ocrCanvas(c, `Sayfa ${i}/${pdf.numPages} (OCR)`);
+          }
+          pagesText.push(txt);
+        }
+      }
+      showProgress(false);
+      const allText = pagesText.length === 1 ? pagesText[0] : pagesText.map((t, i) => `--- Sayfa ${i + 1} ---\n${t}`).join('\n\n');
+      if (!allText.replace(/---.*---/g, '').trim()) {
+        $('ocrResult').innerHTML = `<div class="info-card warning"><span class="info-icon">⚠️</span><p>Bu dosyada okunabilir metin bulunamadı. Görüntü çok bulanık veya düşük çözünürlüklü olabilir.</p></div>`;
+        return;
+      }
+      const words = allText.split(/\s+/).filter(Boolean).length;
+      $('ocrResult').innerHTML = `
         <div class="tool-result">
           <div class="tool-result-header">
             <span class="tool-result-title">📄 Çıkarılan Metin</span>
@@ -1865,1563 +1723,487 @@ function renderPdfOcr(workspace) {
             </div>
           </div>
           <div class="tool-result-stats">
-            <div class="stat-item">
-              <span class="stat-label">Sayfa</span>
-              <span class="stat-value">${totalPages}</span>
-            </div>
-            <div class="stat-item">
-              <span class="stat-label">Kelime</span>
-              <span class="stat-value">${totalWords.toLocaleString('tr-TR')}</span>
-            </div>
-            <div class="stat-item">
-              <span class="stat-label">Karakter</span>
-              <span class="stat-value">${totalChars.toLocaleString('tr-TR')}</span>
-            </div>
-            <div class="stat-item">
-              <span class="stat-label">Boyut</span>
-              <span class="stat-value">${formatFileSize(files[0].size)}</span>
-            </div>
+            <div class="stat-item"><span class="stat-label">Sayfa</span><span class="stat-value">${pagesText.length}</span></div>
+            <div class="stat-item"><span class="stat-label">Kelime</span><span class="stat-value">${words.toLocaleString('tr-TR')}</span></div>
+            <div class="stat-item"><span class="stat-label">Karakter</span><span class="stat-value">${allText.length.toLocaleString('tr-TR')}</span></div>
+            <div class="stat-item"><span class="stat-label">OCR</span><span class="stat-value">${ocrUsed ? ocrUsed + ' sayfa' : 'Gerekmedi'}</span></div>
           </div>
           <div class="tool-result-content" id="ocrText" style="margin-top:0.75rem;max-height:400px;overflow-y:auto;white-space:pre-wrap;font-size:0.8rem;line-height:1.5;">${escapeHtml(allText)}</div>
         </div>`;
-
-      $('copyOcrBtn').addEventListener('click', () => {
-        navigator.clipboard.writeText(allText).then(() => {
-          $('copyOcrBtn').classList.add('copied');
-          $('copyOcrBtn').textContent = '✅ Kopyalandı';
-          setTimeout(() => {
-            $('copyOcrBtn').classList.remove('copied');
-            $('copyOcrBtn').textContent = '📋 Kopyala';
-          }, 2000);
-        });
-      });
-
+      $('copyOcrBtn').addEventListener('click', () => copyText(allText, $('copyOcrBtn')));
       $('downloadOcrBtn').addEventListener('click', () => {
-        const blob = new Blob([allText], { type: 'text/plain;charset=utf-8' });
-        downloadBlob(blob, files[0].name.replace('.pdf', '_metin.txt'));
+        downloadBlob(new Blob([allText], { type: 'text/plain;charset=utf-8' }), baseName(file.name) + '_metin.txt');
         showToast('📥 Metin dosyası indiriliyor...');
       });
-
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-// ═══════════════════════════════════════════════════════════
-// VIDEO TOOL RENDERERS
-// ═══════════════════════════════════════════════════════════
-
-// --- YENİ YTDLP BACKEND ENTEGRASYONU ---
-// NOT: API'yi render.com'da yayınladıktan sonra bu URL'yi kendi adresinizle değiştirin!
-// Örnek: const BACKEND_URL = 'https://sizin-api-adresiniz.onrender.com/api/download';
-const BACKEND_URL = 'https://yt-sunucu.onrender.com/api/download'; 
-
-async function cobaltDownload(mediaUrl, options = {}) {
-  try {
-    const isAudio = options.downloadMode === 'audio' ? 'true' : 'false';
-    const apiUrl = `${BACKEND_URL}?url=${encodeURIComponent(mediaUrl)}&isAudioOnly=${isAudio}`;
-    
-    // API adresi zaten dosyayı döndürdüğü için direkt bu linki tarayıcıya açtırıyoruz
-    return { success: true, url: apiUrl, filename: null };
-  } catch (e) {
-    return { success: false };
-  }
-}
-
-function renderVideoDownload(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">🔗 Video URL'si</label>
-      <input type="url" class="tool-input" id="videoUrl" placeholder="https://www.youtube.com/watch?v=...">
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">📐 Kalite</label>
-      <select class="tool-select" id="videoQuality">
-        <option value="1080">1080p (Full HD)</option>
-        <option value="720" selected>720p (HD)</option>
-        <option value="480">480p</option>
-        <option value="360">360p</option>
-      </select>
-    </div>
-    <div class="info-card warning">
-      <span class="info-icon">⚠️</span>
-      <p>Twitter, Instagram, TikTok ve diğer platformlardan video indirme. <br><small style="color:#f87171;">Not: Sunucu kısıtlamaları nedeniyle YouTube indirmeleri şu an desteklenmemektedir.</small></p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="downloadBtn2" disabled>⬇️ Video İndir</button>
-    </div>
-    <div id="videoResult"></div>`;
-
-  $('videoUrl').addEventListener('input', () => {
-    $('downloadBtn2').disabled = !$('videoUrl').value.trim();
-  });
-
-  $('downloadBtn2').addEventListener('click', async () => {
-    const url = $('videoUrl').value.trim();
-    if (!url) return;
-
-    const quality = $('videoQuality').value;
-    const btn = $('downloadBtn2');
-    btn.disabled = true;
-    btn.innerHTML = '⏳ İndirme bağlantısı hazırlanıyor...';
-
-    $('videoResult').innerHTML = `
-      <div class="info-card" style="margin-top:1rem;">
-        <span class="info-icon">⏳</span>
-        <p>Sunuculara bağlanılıyor, lütfen bekleyin...</p>
-      </div>`;
-
-    try {
-      const result = await cobaltDownload(url, { videoQuality: quality, downloadMode: 'auto' });
-
-      if (result.success) {
-        // Open download URL
-        const a = document.createElement('a');
-        a.href = result.url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        if (result.filename) a.download = result.filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-
-        $('videoResult').innerHTML = `
-          <div class="tool-result" style="margin-top:1rem;">
-            <div class="tool-result-header">
-              <span class="tool-result-title">✅ İndirme Başlatıldı</span>
-            </div>
-            <div class="tool-result-content" style="margin-top:0.5rem;">
-              <p style="font-size:0.85rem;">İndirme başlatıldı. Eğer başlamadıysa aşağıdaki bağlantıya tıklayın:</p>
-              <a href="${result.url}" target="_blank" rel="noopener" style="color:#a78bfa;word-break:break-all;font-size:0.8rem;">📥 İndirme Bağlantısı</a>
-            </div>
-          </div>`;
-        showToast('✅ Video indirme başlatıldı!');
-      } else {
-        $('videoResult').innerHTML = `
-          <div class="info-card warning" style="margin-top:1rem;">
-            <span class="info-icon">⚠️</span>
-            <p>İndirme başarısız oldu. Sunucunuzun (Render.com) aktif olduğundan ve desteklenen bir link girdiğinizden emin olun.</p>
-          </div>`;
-        showToast('❌ İndirme başarısız oldu', true);
-      }
-    } catch (err) {
-      $('videoResult').innerHTML = `
-        <div class="info-card warning" style="margin-top:1rem;">
-          <span class="info-icon">⚠️</span>
-          <p>Sunucuya bağlanılamadı. Lütfen API sunucunuzun çalışır durumda olduğunu kontrol edin.</p>
-        </div>`;
-      showToast('❌ Bağlantı hatası', true);
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = '⬇️ Video İndir';
-    }
-  });
-}
-
-function renderAudioDownload(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">🔗 Video URL'si</label>
-      <input type="url" class="tool-input" id="audioUrl" placeholder="https://www.youtube.com/watch?v=...">
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">🎵 Ses Formatı</label>
-      <select class="tool-select" id="audioFormat">
-        <option value="mp3" selected>MP3</option>
-        <option value="ogg">OGG</option>
-        <option value="wav">WAV</option>
-        <option value="opus">OPUS</option>
-        <option value="best">En İyi Kalite</option>
-      </select>
-    </div>
-    <div class="info-card warning">
-      <span class="info-icon">⚠️</span>
-      <p>Desteklenen platformlardan videonun sesini MP3 olarak doğrudan indirin. <br><small style="color:#f87171;">Not: Sunucu kısıtlamaları nedeniyle YouTube desteklenmemektedir.</small></p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="downloadBtn2" disabled>🎵 Ses İndir</button>
-    </div>
-    <div id="audioResult"></div>`;
-
-  $('audioUrl').addEventListener('input', () => {
-    $('downloadBtn2').disabled = !$('audioUrl').value.trim();
-  });
-
-  $('downloadBtn2').addEventListener('click', async () => {
-    const url = $('audioUrl').value.trim();
-    if (!url) return;
-
-    const format = $('audioFormat').value;
-    const btn = $('downloadBtn2');
-    btn.disabled = true;
-    btn.innerHTML = '⏳ Ses indirme bağlantısı hazırlanıyor...';
-
-    $('audioResult').innerHTML = `
-      <div class="info-card" style="margin-top:1rem;">
-        <span class="info-icon">⏳</span>
-        <p>Sunuculara bağlanılıyor, lütfen bekleyin...</p>
-      </div>`;
-
-    try {
-      const result = await cobaltDownload(url, { audioFormat: format, downloadMode: 'audio' });
-
-      if (result.success) {
-        const a = document.createElement('a');
-        a.href = result.url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        if (result.filename) a.download = result.filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-
-        $('audioResult').innerHTML = `
-          <div class="tool-result" style="margin-top:1rem;">
-            <div class="tool-result-header">
-              <span class="tool-result-title">✅ Ses İndirme Başlatıldı</span>
-            </div>
-            <div class="tool-result-content" style="margin-top:0.5rem;">
-              <p style="font-size:0.85rem;">İndirme başlatıldı. Eğer başlamadıysa aşağıdaki bağlantıya tıklayın:</p>
-              <a href="${result.url}" target="_blank" rel="noopener" style="color:#a78bfa;word-break:break-all;font-size:0.8rem;">📥 İndirme Bağlantısı</a>
-            </div>
-          </div>`;
-        showToast('✅ Ses indirme başlatıldı!');
-      } else {
-        $('audioResult').innerHTML = `
-          <div class="info-card warning" style="margin-top:1rem;">
-            <span class="info-icon">⚠️</span>
-            <p>İndirme başarısız oldu. Sunucunuzun (Render.com) aktif olduğundan ve desteklenen bir link girdiğinizden emin olun.</p>
-          </div>`;
-        showToast('❌ İndirme başarısız oldu', true);
-      }
-    } catch (err) {
-      $('audioResult').innerHTML = `
-        <div class="info-card warning" style="margin-top:1rem;">
-          <span class="info-icon">⚠️</span>
-          <p>Sunucuya bağlanılamadı. Lütfen API sunucunuzun çalışır durumda olduğunu kontrol edin.</p>
-        </div>`;
-      showToast('❌ Bağlantı hatası', true);
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = '🎵 Ses İndir';
-    }
-  });
-}
-
-function renderVideoConvert(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔄 Hedef Format</label>
-      <select class="tool-select" id="videoFormat">
-        <option value="mp4">MP4</option>
-        <option value="webm">WEBM</option>
-        <option value="avi">AVI</option>
-        <option value="mov">MOV</option>
-        <option value="mkv">MKV</option>
-      </select>
-    </div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Video formatı tarayıcıda MediaRecorder API ile dönüştürülür. Tam format desteği için masaüstünde <strong>FFmpeg</strong> kullanın: <code>ffmpeg -i input.avi output.mp4</code></p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertVideoBtn" disabled>🔄 Dönüştür</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'video/*',
-    multiple: false,
-    icon: '🎥',
-    title: 'Video Seçin',
-    subtitle: 'Dönüştürmek istediğiniz videoyu seçin',
-    formats: ['MP4', 'WEBM', 'AVI', 'MOV'],
-    onFiles: (files) => { $('convertVideoBtn').disabled = files.length === 0; }
-  });
-
-  $('convertVideoBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-    const format = $('videoFormat').value;
-
-    if (format === 'mp4' || format === 'webm') {
-      showProgress(true);
-      updateProgress(20, 'Video dönüştürülüyor...', 'Lütfen bekleyin');
-
-      try {
-        const blob = files[0];
-        // For browser-supported conversions, we can re-encode using a video element + canvas + MediaRecorder
-        const videoUrl = URL.createObjectURL(blob);
-        const video = document.createElement('video');
-        video.src = videoUrl;
-        video.muted = true;
-
-        await new Promise((res, rej) => { video.onloadedmetadata = res; video.onerror = rej; });
-
-        const canvas = document.createElement('canvas');
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d');
-
-        const mimeType = format === 'webm' ? 'video/webm;codecs=vp8' : 'video/mp4';
-        let stream;
-        try {
-          stream = canvas.captureStream(30);
-        } catch(e) {
-          showProgress(false);
-          showToast('⚠️ Tarayıcınız bu formatı desteklemiyor. FFmpeg kullanın.', true);
-          return;
-        }
-
-        // Add audio track if exists
-        try {
-          const audioCtx = new AudioContext();
-          const source = audioCtx.createMediaElementSource(video);
-          const dest = audioCtx.createMediaStreamDestination();
-          source.connect(dest);
-          source.connect(audioCtx.destination);
-          dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
-        } catch(e) { /* no audio */ }
-
-        let recorder;
-        try {
-          recorder = new MediaRecorder(stream, { mimeType });
-        } catch(e) {
-          showProgress(false);
-          showToast('⚠️ Bu format tarayıcıda desteklenmiyor. FFmpeg kullanın.', true);
-          return;
-        }
-
-        const chunks = [];
-        recorder.ondataavailable = e => chunks.push(e.data);
-
-        recorder.onstop = () => {
-          const outBlob = new Blob(chunks, { type: mimeType });
-          showSuccessOverlay(outBlob, `video.${format}`, `Dönüştürüldü: ${formatFileSize(outBlob.size)}`);
-          URL.revokeObjectURL(videoUrl);
-        };
-
-        recorder.start();
-        video.play();
-
-        const drawFrame = () => {
-          if (video.ended || video.paused) {
-            recorder.stop();
-            return;
-          }
-          ctx.drawImage(video, 0, 0);
-          updateProgress(20 + (video.currentTime / video.duration) * 70, 'Dönüştürülüyor...', `${Math.round(video.currentTime)}s / ${Math.round(video.duration)}s`);
-          requestAnimationFrame(drawFrame);
-        };
-        drawFrame();
-      } catch (err) {
-        showProgress(false);
-        showToast('❌ Hata: ' + err.message, true);
-      }
-    } else {
-      showToast('⚠️ Bu format için FFmpeg kullanın: ffmpeg -i input output.' + format, true);
-    }
-  });
-}
-
-function renderVideoCompress(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">📦 Sıkıştırma Seviyesi</label>
-      <select class="tool-select" id="compressLevel">
-        <option value="high">Yüksek Kalite (az sıkıştırma)</option>
-        <option value="medium" selected>Orta Kalite (önerilen)</option>
-        <option value="low">Düşük Kalite (çok sıkıştırma)</option>
-      </select>
-    </div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Video sıkıştırma tarayıcıda MediaRecorder ile yapılır. Daha iyi sonuçlar için: <code>ffmpeg -i input.mp4 -crf 28 output.mp4</code></p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="compressVideoBtn" disabled>📦 Sıkıştır</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'video/*',
-    multiple: false,
-    icon: '📦',
-    title: 'Video Seçin',
-    subtitle: 'Sıkıştırmak istediğiniz videoyu seçin',
-    formats: ['MP4', 'WEBM', 'AVI', 'MOV'],
-    onFiles: (files) => { $('compressVideoBtn').disabled = files.length === 0; }
-  });
-
-  $('compressVideoBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const level = $('compressLevel').value;
-    const bitrates = { high: 2500000, medium: 1000000, low: 500000 };
-    const audioBitrates = { high: 128000, medium: 96000, low: 64000 };
-
-    showProgress(true);
-    updateProgress(10, 'Video sıkıştırılıyor...', 'Video yükleniyor');
-
-    let videoStream;
-    let audioTracks = [];
-
-    try {
-      const videoUrl = URL.createObjectURL(files[0]);
-      const video = document.createElement('video');
-      video.src = videoUrl;
-      // Sessizleştirmeyin ki audio track'ler oluşsun ama sesi 0 yapın rahatsız etmesin
-      video.volume = 0;
-      video.crossOrigin = 'anonymous';
-      
-      await new Promise((res, rej) => { video.onloadedmetadata = res; video.onerror = rej; });
-
-      const scale = level === 'low' ? 0.5 : level === 'medium' ? 0.75 : 1;
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(video.videoWidth * scale);
-      canvas.height = Math.round(video.videoHeight * scale);
-      const ctx = canvas.getContext('2d');
-
-      video.play(); // Oynatmayı başlat
-
-      // Canvas üzerinden görüntü stream'ini al
-      const canvasStream = canvas.captureStream(24);
-      
-      // Video elementi üzerinden orijinal ses track'ini al
-      if (video.captureStream) {
-        audioTracks = video.captureStream().getAudioTracks();
-      } else if (video.mozCaptureStream) {
-        audioTracks = video.mozCaptureStream().getAudioTracks();
-      }
-
-      // Görüntü (canvas) ve Ses (video) track'lerini birleştir
-      const combinedStream = new MediaStream([
-        ...canvasStream.getVideoTracks(),
-        ...audioTracks
-      ]);
-
-      // Codec desteğini kontrol et
-      let mimeType = 'video/webm;codecs=vp8,opus';
-      if (!MediaRecorder.isTypeSupported(mimeType)) {
-        mimeType = 'video/webm;codecs=vp8';
-        if (!MediaRecorder.isTypeSupported(mimeType)) {
-          mimeType = 'video/webm';
-        }
-      }
-
-      const recorder = new MediaRecorder(combinedStream, {
-        mimeType: mimeType,
-        videoBitsPerSecond: bitrates[level],
-        audioBitsPerSecond: audioBitrates[level]
-      });
-
-      const chunks = [];
-      recorder.ondataavailable = e => chunks.push(e.data);
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: 'video/webm' });
-        const savedPct = ((files[0].size - blob.size) / files[0].size * 100).toFixed(1);
-        showSuccessOverlay(blob, 'sikistirilmis.webm',
-          `Orijinal: ${formatFileSize(files[0].size)} → ${formatFileSize(blob.size)} (${savedPct}% küçüldü)`);
-        URL.revokeObjectURL(videoUrl);
-      };
-
-      recorder.start();
-
-      const drawFrame = () => {
-        if (video.ended || video.paused) { recorder.stop(); return; }
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        updateProgress(10 + (video.currentTime / video.duration) * 85, 'Sıkıştırılıyor...', `${Math.round(video.currentTime)}s / ${Math.round(video.duration)}s`);
-        requestAnimationFrame(drawFrame);
-      };
-      drawFrame();
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-function renderVideoExtractAudio(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Videodan ses dosyasını ayırır. Tarayıcıda Web Audio API kullanılarak ses çıkarılır. Tam destek için: <code>ffmpeg -i video.mp4 -vn audio.mp3</code></p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="extractBtn" disabled>🎧 Ses Ayır</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'video/*',
-    multiple: false,
-    icon: '🎧',
-    title: 'Video Seçin',
-    subtitle: 'Ses çıkarmak istediğiniz videoyu seçin',
-    formats: ['MP4', 'WEBM', 'MOV'],
-    onFiles: (files) => { $('extractBtn').disabled = files.length === 0; }
-  });
-
-  $('extractBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(20, 'Ses ayırılıyor...', 'Video işleniyor');
-
-    try {
-      const videoUrl = URL.createObjectURL(files[0]);
-      const video = document.createElement('video');
-      video.src = videoUrl;
-
-      await new Promise((res, rej) => { video.onloadedmetadata = res; video.onerror = rej; });
-
-      const audioCtx = new AudioContext();
-      const source = audioCtx.createMediaElementSource(video);
-      const dest = audioCtx.createMediaStreamDestination();
-      source.connect(dest);
-
-      const recorder = new MediaRecorder(dest.stream, { mimeType: 'audio/webm;codecs=opus' });
-      const chunks = [];
-      recorder.ondataavailable = e => chunks.push(e.data);
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: 'audio/webm' });
-        showSuccessOverlay(blob, 'ses.webm', `Ses çıkarıldı: ${formatFileSize(blob.size)}`);
-        URL.revokeObjectURL(videoUrl);
-      };
-
-      recorder.start();
-      video.play();
-
-      video.onended = () => recorder.stop();
-
-      const updateProgressLoop = () => {
-        if (video.ended) return;
-        updateProgress(20 + (video.currentTime / video.duration) * 75, 'Ses ayırılıyor...', `${Math.round(video.currentTime)}s / ${Math.round(video.duration)}s`);
-        requestAnimationFrame(updateProgressLoop);
-      };
-      updateProgressLoop();
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-function renderVideoScreenshot(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div id="screenshotControls" style="display:none;margin-top:1rem;">
-      <div class="tool-input-group">
-        <label class="tool-label">⏱️ Zaman (saniye)</label>
-        <div class="tool-range-container">
-          <input type="range" class="tool-range" id="screenshotTime" min="0" max="100" value="0" step="0.1">
-          <span class="tool-range-value" id="screenshotTimeVal">0s</span>
-        </div>
-      </div>
-      <div class="canvas-preview" id="screenshotPreview"></div>
-      <div class="tool-btn-row">
-        <button class="tool-btn tool-btn-primary" id="captureBtn">📸 Yakala ve İndir</button>
-      </div>
-    </div>`;
-
-  let videoEl = null;
-  let canvasEl = null;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'video/*',
-    multiple: false,
-    icon: '📸',
-    title: 'Video Seçin',
-    subtitle: 'Ekran görüntüsü almak istediğiniz videoyu seçin',
-    formats: ['MP4', 'WEBM', 'MOV'],
-    onFiles: async (files) => {
-      if (files.length === 0) {
-        $('screenshotControls').style.display = 'none';
-        return;
-      }
-
-      const url = URL.createObjectURL(files[0]);
-      videoEl = document.createElement('video');
-      videoEl.src = url;
-      videoEl.muted = true;
-
-      await new Promise((res, rej) => { videoEl.onloadedmetadata = res; videoEl.onerror = rej; });
-
-      const slider = $('screenshotTime');
-      slider.max = videoEl.duration;
-      slider.value = 0;
-      $('screenshotTimeVal').textContent = '0s';
-
-      canvasEl = document.createElement('canvas');
-      canvasEl.width = videoEl.videoWidth;
-      canvasEl.height = videoEl.videoHeight;
-      $('screenshotPreview').innerHTML = '';
-      $('screenshotPreview').appendChild(canvasEl);
-
-      // Draw first frame
-      videoEl.currentTime = 0;
-      videoEl.onseeked = () => {
-        canvasEl.getContext('2d').drawImage(videoEl, 0, 0);
-      };
-
-      $('screenshotControls').style.display = 'block';
-
-      slider.addEventListener('input', () => {
-        const t = parseFloat(slider.value);
-        $('screenshotTimeVal').textContent = t.toFixed(1) + 's';
-        videoEl.currentTime = t;
-      });
-    }
-  });
-
-  document.addEventListener('click', e => {
-    if (e.target.id === 'captureBtn' && canvasEl) {
-      canvasEl.toBlob(blob => {
-        downloadBlob(blob, 'screenshot.jpg');
-        showToast('📸 Ekran görüntüsü indirildi');
-      }, 'image/jpeg', 0.95);
-    }
-  });
-}
-
-function renderVideoMerge(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Videolar tarayıcınızda gerçek zamanlı işlenerek birleştirilir (ffmpeg gerektirmez). İşlem süresi videoların toplam uzunluğu kadardır. <b>Lütfen işlem bitene kadar sekmeyi açık tutun.</b></p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="mergeVideoBtn" disabled>📎 Videoları Birleştir</button>
-    </div>`;
-
-  let selectedFiles = [];
-
-  createFileUploadUI($('fileUploadContainer'), {
-    accept: 'video/*',
-    multiple: true,
-    icon: '📎',
-    title: 'Videoları Seçin',
-    subtitle: 'Birleştirmek istediğiniz sıraya göre videoları seçin',
-    formats: ['MP4', 'WEBM', 'MOV'],
-    onFiles: (files) => { 
-      selectedFiles = Array.from(files);
-      $('mergeVideoBtn').disabled = selectedFiles.length < 2; 
-    }
-  });
-
-  $('mergeVideoBtn').addEventListener('click', async () => {
-    if (selectedFiles.length < 2) return;
-    
-    showProgress(true);
-    updateProgress(10, 'Videolar hazırlanıyor...', 'Lütfen bekleyin (İşlem videoların süresi kadar sürecektir)');
-
-    try {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      
-      const firstVideo = document.createElement('video');
-      firstVideo.src = URL.createObjectURL(selectedFiles[0]);
-      await new Promise(r => { firstVideo.onloadedmetadata = r; });
-      
-      canvas.width = firstVideo.videoWidth || 1280;
-      canvas.height = firstVideo.videoHeight || 720;
-      
-      const stream = canvas.captureStream(30);
-      
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const dest = audioCtx.createMediaStreamDestination();
-      
-      const tracks = [...stream.getVideoTracks(), ...dest.stream.getAudioTracks()];
-      const combinedStream = new MediaStream(tracks);
-      
-      const recorder = new MediaRecorder(combinedStream, { mimeType: 'video/webm' });
-      const chunks = [];
-      recorder.ondataavailable = e => chunks.push(e.data);
-      
-      let currentVideoIndex = 0;
-      
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: 'video/webm' });
-        showProgress(false);
-        showSuccessOverlay(blob, 'birlestirilmis_video.webm', `Videolar başarıyla birleştirildi (${formatFileSize(blob.size)})`);
-      };
-
-      recorder.start();
-
-      const playNextVideo = async () => {
-        if (currentVideoIndex >= selectedFiles.length) {
-          recorder.stop();
-          return;
-        }
-
-        updateProgress(20 + (currentVideoIndex / selectedFiles.length) * 70, `${currentVideoIndex + 1}. Video İşleniyor...`, selectedFiles[currentVideoIndex].name);
-
-        const video = document.createElement('video');
-        video.src = URL.createObjectURL(selectedFiles[currentVideoIndex]);
-        video.muted = true; // Video element itself is muted
-        video.crossOrigin = 'anonymous';
-        
-        await new Promise(r => { video.onloadedmetadata = r; });
-        
-        const source = audioCtx.createMediaElementSource(video);
-        source.connect(dest);
-        
-        video.play();
-        
-        const drawFrame = () => {
-          if (video.paused || video.ended) return;
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-          // Scale to fit
-          const hRatio = canvas.width / video.videoWidth;
-          const vRatio = canvas.height / video.videoHeight;
-          const ratio  = Math.min(hRatio, vRatio);
-          const centerShift_x = (canvas.width - video.videoWidth*ratio) / 2;
-          const centerShift_y = (canvas.height - video.videoHeight*ratio) / 2;  
-          ctx.drawImage(video, 0,0, video.videoWidth, video.videoHeight, centerShift_x,centerShift_y,video.videoWidth*ratio, video.videoHeight*ratio);
-          requestAnimationFrame(drawFrame);
-        };
-        
-        video.addEventListener('play', () => drawFrame());
-
-        video.addEventListener('ended', () => {
-          source.disconnect();
-          URL.revokeObjectURL(video.src);
-          currentVideoIndex++;
-          playNextVideo();
-        });
-      };
-
-      audioCtx.resume().then(() => playNextVideo());
-
-    } catch (err) {
-      showProgress(false);
-      showToast('❌ Birleştirme hatası: ' + err.message, true);
-    }
-  });
-}
-
-function renderVideoTrim(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div id="trimControls" style="display:none;margin-top:1rem;">
-      <div class="tool-input-group">
-        <label class="tool-label">⏱️ Başlangıç (saniye)</label>
-        <input type="number" class="tool-input" id="trimStart" value="0" min="0" step="0.1">
-      </div>
-      <div class="tool-input-group">
-        <label class="tool-label">⏱️ Bitiş (saniye)</label>
-        <input type="number" class="tool-input" id="trimEnd" value="0" min="0" step="0.1">
-      </div>
-    </div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Video kırpma MediaRecorder API ile yapılır. Başlangıç ve bitiş zamanlarını saniye cinsinden girin.</p>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="trimBtn" disabled>✂️ Videoyu Kırp</button>
-    </div>`;
-
-  let videoDuration = 0;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'video/*',
-    multiple: false,
-    icon: '✂️',
-    title: 'Video Seçin',
-    subtitle: 'Kırpmak istediğiniz videoyu seçin',
-    formats: ['MP4', 'WEBM', 'MOV'],
-    onFiles: async (files) => {
-      if (files.length > 0) {
-        const video = document.createElement('video');
-        video.src = URL.createObjectURL(files[0]);
-        await new Promise(r => { video.onloadedmetadata = r; });
-        videoDuration = video.duration;
-        $('trimEnd').value = Math.round(videoDuration * 10) / 10;
-        $('trimEnd').max = videoDuration;
-        $('trimStart').max = videoDuration;
-        $('trimControls').style.display = 'block';
-        $('trimBtn').disabled = false;
-      } else {
-        $('trimControls').style.display = 'none';
-        $('trimBtn').disabled = true;
-      }
-    }
-  });
-
-  $('trimBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const start = parseFloat($('trimStart').value);
-    const end = parseFloat($('trimEnd').value);
-
-    if (start >= end) { showToast('⚠️ Başlangıç bitiş zamanından küçük olmalı', true); return; }
-
-    showProgress(true);
-    updateProgress(10, 'Video kırpılıyor...', '');
-
-    try {
-      const videoUrl = URL.createObjectURL(files[0]);
-      const video = document.createElement('video');
-      video.src = videoUrl;
-      video.muted = true;
-      await new Promise(r => { video.onloadedmetadata = r; });
-
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-
-      const stream = canvas.captureStream(30);
-
-      try {
-        const audioCtx = new AudioContext();
-        const src = audioCtx.createMediaElementSource(video);
-        const dest = audioCtx.createMediaStreamDestination();
-        src.connect(dest);
-        dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
-      } catch(e) {}
-
-      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-      const chunks = [];
-      recorder.ondataavailable = e => chunks.push(e.data);
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: 'video/webm' });
-        showSuccessOverlay(blob, 'kirpilmis.webm', `${(end - start).toFixed(1)}s video kırpıldı (${formatFileSize(blob.size)})`);
-        URL.revokeObjectURL(videoUrl);
-      };
-
-      video.currentTime = start;
-      await new Promise(r => { video.onseeked = r; });
-
-      recorder.start();
-      video.play();
-
-      const drawFrame = () => {
-        if (video.currentTime >= end || video.ended) { video.pause(); recorder.stop(); return; }
-        ctx.drawImage(video, 0, 0);
-        updateProgress(10 + ((video.currentTime - start) / (end - start)) * 85, 'Kırpılıyor...', `${(video.currentTime - start).toFixed(1)}s / ${(end - start).toFixed(1)}s`);
-        requestAnimationFrame(drawFrame);
-      };
-      drawFrame();
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-// ═══════════════════════════════════════════════════════════
-// IMAGE TOOL RENDERERS
-// ═══════════════════════════════════════════════════════════
-
-function renderImgRemoveBg(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="info-card">
-      <span class="info-icon">💡</span>
-      <p>Basit renk tabanlı arka plan kaldırma. Beyaz veya tek renkli arka planlar için en iyi sonucu verir. Canvas API ile işlenir.</p>
-    </div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">Eşik Değeri (hassasiyet)</label>
-      <div class="tool-range-container">
-        <input type="range" class="tool-range" id="bgThreshold" min="10" max="100" value="30">
-        <span class="tool-range-value" id="bgThresholdVal">30</span>
-      </div>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="removeBgBtn" disabled>✨ Arka Planı Kaldır</button>
-    </div>
-    <div id="bgResult"></div>`;
-
-  $('bgThreshold').addEventListener('input', e => {
-    $('bgThresholdVal').textContent = e.target.value;
-  });
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: false,
-    icon: '✨',
-    title: 'Resim Seçin',
-    subtitle: 'Arka planını kaldırmak istediğiniz resmi seçin',
-    formats: ['JPG', 'PNG', 'WEBP'],
-    onFiles: (files) => { $('removeBgBtn').disabled = files.length === 0; }
-  });
-
-  $('removeBgBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    showProgress(true);
-    updateProgress(30, 'Arka plan kaldırılıyor...', '');
-
-    try {
-      const dataUrl = await readFileAsDataURL(files[0]);
-      const img = await loadImage(dataUrl);
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const data = imageData.data;
-      const threshold = parseInt($('bgThreshold').value);
-
-      // Get background color from top-left pixel
-      const bgR = data[0], bgG = data[1], bgB = data[2];
-
-      for (let i = 0; i < data.length; i += 4) {
-        const diff = Math.abs(data[i] - bgR) + Math.abs(data[i+1] - bgG) + Math.abs(data[i+2] - bgB);
-        if (diff < threshold * 3) {
-          data[i+3] = 0; // Make transparent
-        }
-      }
-
-      ctx.putImageData(imageData, 0, 0);
-
-      updateProgress(90, 'Kaydediliyor...', '');
-
-      canvas.toBlob(blob => {
-        const resultDiv = $('bgResult');
-        resultDiv.innerHTML = `<div class="canvas-preview"><img src="${URL.createObjectURL(blob)}" alt="Sonuç"></div>`;
-        showSuccessOverlay(blob, 'arkaplan_kaldirilmis.png', `Arka plan kaldırıldı (${formatFileSize(blob.size)})`);
-      }, 'image/png');
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-function renderImgCompress(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">📦 Kalite</label>
-      <div class="tool-range-container">
-        <input type="range" class="tool-range" id="imgQuality" min="10" max="100" value="70">
-        <span class="tool-range-value" id="imgQualityVal">70%</span>
-      </div>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="compressImgBtn" disabled>📦 Sıkıştır</button>
-    </div>`;
-
-  $('imgQuality').addEventListener('input', e => {
-    $('imgQualityVal').textContent = e.target.value + '%';
-  });
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: true,
-    icon: '📦',
-    title: 'Resim Seçin',
-    subtitle: 'Sıkıştırmak istediğiniz resimleri seçin',
-    formats: ['JPG', 'PNG', 'WEBP'],
-    onFiles: (files) => { $('compressImgBtn').disabled = files.length === 0; }
-  });
-
-  $('compressImgBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const quality = parseInt($('imgQuality').value) / 100;
-
-    if (files.length === 1) {
-      showProgress(true);
-      updateProgress(30, 'Resim sıkıştırılıyor...', files[0].name);
-
-      try {
-        const dataUrl = await readFileAsDataURL(files[0]);
-        const img = await loadImage(dataUrl);
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        canvas.getContext('2d').drawImage(img, 0, 0);
-
-        canvas.toBlob(blob => {
-          const savedPct = ((files[0].size - blob.size) / files[0].size * 100).toFixed(1);
-          showSuccessOverlay(blob, 'sikistirilmis.jpg',
-            `Orijinal: ${formatFileSize(files[0].size)} → ${formatFileSize(blob.size)} (${savedPct}% küçüldü)`);
-        }, 'image/jpeg', quality);
-      } catch(err) {
-        showProgress(false);
-        showToast('❌ Hata: ' + err.message, true);
-      }
-    } else {
-      // Multiple files: compress and download each
-      showProgress(true);
-      for (let i = 0; i < files.length; i++) {
-        updateProgress((i / files.length) * 90, `Sıkıştırılıyor... (${i + 1}/${files.length})`, files[i].name);
-
-        try {
-          const dataUrl = await readFileAsDataURL(files[i]);
-          const img = await loadImage(dataUrl);
-          const canvas = document.createElement('canvas');
-          canvas.width = img.width;
-          canvas.height = img.height;
-          canvas.getContext('2d').drawImage(img, 0, 0);
-
-          await new Promise(resolve => {
-            canvas.toBlob(blob => {
-              downloadBlob(blob, files[i].name.replace(/\.[^.]+$/, '_compressed.jpg'));
-              resolve();
-            }, 'image/jpeg', quality);
-          });
-          await sleep(100);
-        } catch(err) {
-          showToast(`⚠️ ${files[i].name} sıkıştırılamadı`, true);
-        }
-      }
-      showProgress(false);
-      showToast(`✅ ${files.length} resim sıkıştırıldı ve indirildi`);
-    }
-  });
-}
-
-function renderImgJpgPng(workspace) {
-  renderImgFormatConverter(workspace, 'JPG', 'PNG');
-}
-
-function renderImgWebpPng(workspace) {
-  renderImgFormatConverter(workspace, 'WEBP', 'PNG');
-}
-
-function renderImgFormatConverter(workspace, formatA, formatB) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔄 Hedef Format</label>
-      <select class="tool-select" id="targetFormat">
-        <option value="${formatB.toLowerCase()}">${formatA} → ${formatB}</option>
-        <option value="${formatA.toLowerCase()}">${formatB} → ${formatA}</option>
-      </select>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertImgBtn" disabled>🔄 Dönüştür</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: true,
-    icon: '🔄',
-    title: 'Resim Seçin',
-    subtitle: 'Dönüştürmek istediğiniz resimleri seçin',
-    formats: [formatA, formatB],
-    onFiles: (files) => { $('convertImgBtn').disabled = files.length === 0; }
-  });
-
-  $('convertImgBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const target = $('targetFormat').value;
-    const mimeMap = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
-    const mimeType = mimeMap[target] || 'image/png';
-
-    showProgress(true);
-
-    for (let i = 0; i < files.length; i++) {
-      updateProgress((i / files.length) * 90, `Dönüştürülüyor... (${i + 1}/${files.length})`, files[i].name);
-
-      try {
-        const dataUrl = await readFileAsDataURL(files[i]);
-        const img = await loadImage(dataUrl);
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
-
-        if (target === 'jpg' || target === 'jpeg') {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-        ctx.drawImage(img, 0, 0);
-
-        await new Promise(resolve => {
-          canvas.toBlob(blob => {
-            const newName = files[i].name.replace(/\.[^.]+$/, `.${target}`);
-            if (files.length === 1) {
-              showSuccessOverlay(blob, newName, `Dönüştürüldü: ${formatFileSize(blob.size)}`);
-            } else {
-              downloadBlob(blob, newName);
-            }
-            resolve();
-          }, mimeType, 0.92);
-        });
-        await sleep(50);
-      } catch(err) {
-        showToast(`⚠️ ${files[i].name} dönüştürülemedi`, true);
-      }
-    }
-
-    if (files.length > 1) {
-      showProgress(false);
-      showToast(`✅ ${files.length} resim dönüştürüldü`);
-    }
-  });
-}
-
-function renderImgResize(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div id="resizeControls" style="display:none;margin-top:1rem;">
-      <div class="tool-input-group">
-        <label class="tool-label">📐 Genişlik (px)</label>
-        <input type="number" class="tool-input" id="resizeWidth" placeholder="Genişlik" min="1">
-      </div>
-      <div class="tool-input-group">
-        <label class="tool-label">📐 Yükseklik (px)</label>
-        <input type="number" class="tool-input" id="resizeHeight" placeholder="Yükseklik" min="1">
-      </div>
-      <div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:1rem;">
-        <input type="checkbox" id="keepRatio" checked style="accent-color:var(--accent-indigo);">
-        <label for="keepRatio" style="font-size:0.78rem;color:var(--text-secondary);">En-boy oranını koru</label>
-      </div>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="resizeBtn" disabled>📐 Yeniden Boyutlandır</button>
-    </div>`;
-
-  let originalWidth = 0, originalHeight = 0;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: false,
-    icon: '📐',
-    title: 'Resim Seçin',
-    subtitle: 'Boyutlandırmak istediğiniz resmi seçin',
-    formats: ['JPG', 'PNG', 'WEBP'],
-    onFiles: async (files) => {
-      if (files.length > 0) {
-        const dataUrl = await readFileAsDataURL(files[0]);
-        const dims = await getImageDimensions(dataUrl);
-        originalWidth = dims.width;
-        originalHeight = dims.height;
-        $('resizeWidth').value = dims.width;
-        $('resizeHeight').value = dims.height;
-        $('resizeControls').style.display = 'block';
-        $('resizeBtn').disabled = false;
-      } else {
-        $('resizeControls').style.display = 'none';
-        $('resizeBtn').disabled = true;
-      }
-    }
-  });
-
-  $('resizeWidth').addEventListener('input', () => {
-    if ($('keepRatio').checked && originalWidth) {
-      const ratio = originalHeight / originalWidth;
-      $('resizeHeight').value = Math.round(parseInt($('resizeWidth').value) * ratio);
-    }
-  });
-
-  $('resizeHeight').addEventListener('input', () => {
-    if ($('keepRatio').checked && originalHeight) {
-      const ratio = originalWidth / originalHeight;
-      $('resizeWidth').value = Math.round(parseInt($('resizeHeight').value) * ratio);
-    }
-  });
-
-  $('resizeBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const newWidth = parseInt($('resizeWidth').value);
-    const newHeight = parseInt($('resizeHeight').value);
-    if (!newWidth || !newHeight) { showToast('⚠️ Boyut değerlerini girin', true); return; }
-
-    showProgress(true);
-    updateProgress(50, 'Yeniden boyutlandırılıyor...', `${newWidth}x${newHeight}`);
-
-    try {
-      const dataUrl = await readFileAsDataURL(files[0]);
-      const img = await loadImage(dataUrl);
-      const canvas = document.createElement('canvas');
-      canvas.width = newWidth;
-      canvas.height = newHeight;
-      canvas.getContext('2d').drawImage(img, 0, 0, newWidth, newHeight);
-
-      canvas.toBlob(blob => {
-        showSuccessOverlay(blob, 'yeniboyut.png',
-          `${originalWidth}x${originalHeight} → ${newWidth}x${newHeight} (${formatFileSize(blob.size)})`);
-      }, 'image/png');
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-function renderImgBatch(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔧 İşlem Seçin</label>
-      <select class="tool-select" id="batchOp">
-        <option value="compress">Sıkıştır (JPEG %70)</option>
-        <option value="resize50">%50 Küçült</option>
-        <option value="resize25">%25 Küçült</option>
-        <option value="topng">PNG'ye Dönüştür</option>
-        <option value="tojpg">JPG'ye Dönüştür</option>
-        <option value="towebp">WEBP'ye Dönüştür</option>
-      </select>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="batchBtn" disabled>📚 Toplu İşle</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: true,
-    icon: '📚',
-    title: 'Resimleri Seçin',
-    subtitle: 'Toplu işlemek istediğiniz resimleri seçin',
-    formats: ['JPG', 'PNG', 'WEBP', 'BMP'],
-    onFiles: (files) => { $('batchBtn').disabled = files.length === 0; }
-  });
-
-  $('batchBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const op = $('batchOp').value;
-    showProgress(true);
-
-    for (let i = 0; i < files.length; i++) {
-      updateProgress((i / files.length) * 90, `İşleniyor... (${i + 1}/${files.length})`, files[i].name);
-
-      try {
-        const dataUrl = await readFileAsDataURL(files[i]);
-        const img = await loadImage(dataUrl);
-        const canvas = document.createElement('canvas');
-
-        let scale = 1;
-        if (op === 'resize50') scale = 0.5;
-        if (op === 'resize25') scale = 0.25;
-
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        const ctx = canvas.getContext('2d');
-
-        if (op === 'tojpg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-        let mimeType = 'image/png';
-        let ext = 'png';
-        let quality = 0.92;
-
-        if (op === 'compress' || op === 'tojpg') { mimeType = 'image/jpeg'; ext = 'jpg'; quality = 0.7; }
-        if (op === 'towebp') { mimeType = 'image/webp'; ext = 'webp'; quality = 0.85; }
-
-        await new Promise(resolve => {
-          canvas.toBlob(blob => {
-            const newName = files[i].name.replace(/\.[^.]+$/, `_batch.${ext}`);
-            downloadBlob(blob, newName);
-            resolve();
-          }, mimeType, quality);
-        });
-        await sleep(100);
-      } catch(err) {
-        showToast(`⚠️ ${files[i].name} işlenemedi`, true);
-      }
-    }
-
-    showProgress(false);
-    showToast(`✅ ${files.length} resim işlendi ve indirildi`);
-  });
-}
-
-function renderImgRotate(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">🔄 Döndürme</label>
-      <select class="tool-select" id="imgRotateAngle">
-        <option value="90">90° Saat Yönünde</option>
-        <option value="180">180°</option>
-        <option value="270">90° Saat Yönü Tersine</option>
-        <option value="flipH">Yatay Çevir</option>
-        <option value="flipV">Dikey Çevir</option>
-      </select>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="rotateImgBtn" disabled>🔄 Döndür</button>
-    </div>`;
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: false,
-    icon: '🔄',
-    title: 'Resim Seçin',
-    subtitle: 'Döndürmek istediğiniz resmi seçin',
-    formats: ['JPG', 'PNG', 'WEBP'],
-    onFiles: (files) => { $('rotateImgBtn').disabled = files.length === 0; }
-  });
-
-  $('rotateImgBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    if (files.length === 0) return;
-
-    const action = $('imgRotateAngle').value;
-
-    showProgress(true);
-    updateProgress(50, 'Resim döndürülüyor...', '');
-
-    try {
-      const dataUrl = await readFileAsDataURL(files[0]);
-      const img = await loadImage(dataUrl);
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-
-      if (action === '90' || action === '270') {
-        canvas.width = img.height;
-        canvas.height = img.width;
-      } else {
-        canvas.width = img.width;
-        canvas.height = img.height;
-      }
-
-      ctx.save();
-      if (action === '90') {
-        ctx.translate(canvas.width, 0);
-        ctx.rotate(Math.PI / 2);
-      } else if (action === '180') {
-        ctx.translate(canvas.width, canvas.height);
-        ctx.rotate(Math.PI);
-      } else if (action === '270') {
-        ctx.translate(0, canvas.height);
-        ctx.rotate(-Math.PI / 2);
-      } else if (action === 'flipH') {
-        ctx.translate(canvas.width, 0);
-        ctx.scale(-1, 1);
-      } else if (action === 'flipV') {
-        ctx.translate(0, canvas.height);
-        ctx.scale(1, -1);
-      }
-      ctx.drawImage(img, 0, 0);
-      ctx.restore();
-
-      canvas.toBlob(blob => {
-        showSuccessOverlay(blob, 'dondurulmus.png', `Resim döndürüldü (${formatFileSize(blob.size)})`);
-      }, 'image/png');
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-function renderImgWatermark(workspace) {
-  workspace.innerHTML = `<div id="fileUploadContainer"></div>
-    <div class="tool-input-group" style="margin-top:1rem;">
-      <label class="tool-label">💧 Filigran Metni</label>
-      <input type="text" class="tool-input" id="imgWatermarkText" placeholder="Filigran metni girin">
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">Saydamlık</label>
-      <div class="tool-range-container">
-        <input type="range" class="tool-range" id="imgWatermarkOpacity" min="5" max="80" value="30">
-        <span class="tool-range-value" id="imgWatermarkOpacityVal">30%</span>
-      </div>
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">Konum</label>
-      <select class="tool-select" id="imgWatermarkPos">
-        <option value="center">Orta</option>
-        <option value="topleft">Sol Üst</option>
-        <option value="topright">Sağ Üst</option>
-        <option value="bottomleft">Sol Alt</option>
-        <option value="bottomright">Sağ Alt</option>
-        <option value="tile">Tekrarlı (Döşeme)</option>
-      </select>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="imgWmBtn" disabled>💧 Filigran Ekle</button>
-    </div>`;
-
-  $('imgWatermarkOpacity').addEventListener('input', e => {
-    $('imgWatermarkOpacityVal').textContent = e.target.value + '%';
-  });
-
-  const uploader = createFileUploadUI($('fileUploadContainer'), {
-    accept: 'image/*',
-    multiple: false,
-    icon: '💧',
-    title: 'Resim Seçin',
-    subtitle: 'Filigran eklemek istediğiniz resmi seçin',
-    formats: ['JPG', 'PNG', 'WEBP'],
-    onFiles: (files) => { $('imgWmBtn').disabled = files.length === 0; }
-  });
-
-  $('imgWmBtn').addEventListener('click', async () => {
-    const files = uploader.getFiles();
-    const text = $('imgWatermarkText').value.trim();
-    if (files.length === 0) return;
-    if (!text) { showToast('⚠️ Filigran metni girin', true); return; }
-
-    const opacity = parseInt($('imgWatermarkOpacity').value) / 100;
-    const position = $('imgWatermarkPos').value;
-
-    showProgress(true);
-    updateProgress(50, 'Filigran ekleniyor...', '');
-
-    try {
-      const dataUrl = await readFileAsDataURL(files[0]);
-      const img = await loadImage(dataUrl);
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-
-      ctx.globalAlpha = opacity;
-      ctx.fillStyle = '#ffffff';
-      const fontSize = Math.max(16, Math.min(img.width, img.height) / 15);
-      ctx.font = `bold ${fontSize}px Inter, Arial, sans-serif`;
-      ctx.shadowColor = 'rgba(0,0,0,0.5)';
-      ctx.shadowBlur = 4;
-
-      const textWidth = ctx.measureText(text).width;
-
-      if (position === 'tile') {
-        for (let y = fontSize; y < img.height; y += fontSize * 4) {
-          for (let x = 0; x < img.width; x += textWidth + fontSize * 3) {
-            ctx.save();
-            ctx.translate(x, y);
-            ctx.rotate(-Math.PI / 6);
-            ctx.fillText(text, 0, 0);
-            ctx.restore();
-          }
-        }
-      } else {
-        let x, y;
-        if (position === 'center') { x = (img.width - textWidth) / 2; y = img.height / 2; }
-        else if (position === 'topleft') { x = fontSize; y = fontSize * 2; }
-        else if (position === 'topright') { x = img.width - textWidth - fontSize; y = fontSize * 2; }
-        else if (position === 'bottomleft') { x = fontSize; y = img.height - fontSize; }
-        else { x = img.width - textWidth - fontSize; y = img.height - fontSize; }
-        ctx.fillText(text, x, y);
-      }
-
-      ctx.globalAlpha = 1;
-      ctx.shadowBlur = 0;
-
-      canvas.toBlob(blob => {
-        showSuccessOverlay(blob, 'filigranli.png', `Filigran eklendi (${formatFileSize(blob.size)})`);
-      }, 'image/png');
-    } catch(err) {
-      showProgress(false);
-      showToast('❌ Hata: ' + err.message, true);
-    }
-  });
-}
-
-function renderQrGenerate(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">📱 QR Kod İçeriği</label>
-      <input type="text" class="tool-input" id="qrText" placeholder="URL veya metin girin">
-    </div>
-    <div class="tool-input-group">
-      <label class="tool-label">📐 Boyut (px)</label>
-      <div class="tool-range-container">
-        <input type="range" class="tool-range" id="qrSize" min="100" max="500" value="256">
-        <span class="tool-range-value" id="qrSizeVal">256</span>
-      </div>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="qrBtn">📱 QR Kod Oluştur</button>
-    </div>
-    <div id="qrResult"></div>`;
-
-  $('qrSize').addEventListener('input', e => {
-    $('qrSizeVal').textContent = e.target.value;
-  });
-
-  $('qrBtn').addEventListener('click', () => {
-    const text = $('qrText').value.trim();
-    if (!text) { showToast('⚠️ QR kod içeriği girin', true); return; }
-
-    const size = parseInt($('qrSize').value);
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-
-    // Simple QR Code generator using Canvas
-    generateQRCode(ctx, text, size);
-
-    const resultDiv = $('qrResult');
-    resultDiv.innerHTML = `<div class="canvas-preview" style="margin-top:1rem;"></div>
-      <div class="tool-btn-row">
-        <button class="tool-btn tool-btn-success" id="downloadQr">📥 QR Kodu İndir</button>
-      </div>`;
-
-    resultDiv.querySelector('.canvas-preview').appendChild(canvas);
-
-    $('downloadQr').addEventListener('click', () => {
-      canvas.toBlob(blob => {
-        downloadBlob(blob, 'qrcode.png');
-        showToast('📥 QR kod indirildi');
-      }, 'image/png');
+      showToast(`✅ ${words} kelime çıkarıldı`);
     });
   });
 }
 
-// Simple QR code generator using Canvas (basic version)
-function generateQRCode(ctx, text, size) {
-  // This is a simplified QR code - creates a visual representation
-  // For production, you'd use a library like qrcode.js
-  const moduleCount = Math.max(21, Math.min(41, 21 + Math.floor(text.length / 10) * 4));
-  const moduleSize = size / moduleCount;
 
-  // White background
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, size, size);
+// ═══════════════════════════════════════════════════════════
+// RESİM ARAÇLARI
+// ═══════════════════════════════════════════════════════════
 
-  // Generate pseudo-random pattern based on text
-  ctx.fillStyle = '#000000';
+function imgToolShell(workspace, { inputs = '', info = '', button, btnId, extra = '' }) {
+  workspace.innerHTML = `<div id="fileUploadContainer"></div>
+    ${inputs}
+    ${info ? `<div class="info-card"><span class="info-icon">💡</span><p>${info}</p></div>` : ''}
+    <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="${btnId}" disabled>${button}</button></div>
+    ${extra}`;
+}
 
-  // Finder patterns (3 corners)
-  drawFinderPattern(ctx, 0, 0, moduleSize);
-  drawFinderPattern(ctx, (moduleCount - 7) * moduleSize, 0, moduleSize);
-  drawFinderPattern(ctx, 0, (moduleCount - 7) * moduleSize, moduleSize);
+function rangeInput(id, label, min, max, val, suffix = '') {
+  return `<div class="tool-input-group">
+    <label class="tool-label">${label}</label>
+    <div class="tool-range-container">
+      <input type="range" class="tool-range" id="${id}" min="${min}" max="${max}" value="${val}">
+      <span class="tool-range-value" id="${id}Val">${val}${suffix}</span>
+    </div></div>`;
+}
+function bindRange(id, suffix = '') { $(id).addEventListener('input', e => { $(id + 'Val').textContent = e.target.value + suffix; }); }
 
-  // Data modules (simplified - not actual QR encoding)
-  let hash = 0;
-  for (let i = 0; i < text.length; i++) {
-    hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+// Birden fazla resmi tek tek işleyip tek dosya ya da ZIP olarak verir
+async function processImages(files, fn, zipName, label) {
+  const outputs = [];
+  for (let i = 0; i < files.length; i++) {
+    updateProgress(5 + (i / files.length) * 88, `${label} (${i + 1}/${files.length})`, files[i].name);
+    try { outputs.push(await fn(files[i])); }
+    catch (e) { if (files.length === 1) throw e; showToast(`⚠️ ${files[i].name}: ${e.message}`, true); }
   }
+  return outputs;
+}
 
-  for (let r = 0; r < moduleCount; r++) {
-    for (let c = 0; c < moduleCount; c++) {
-      // Skip finder pattern areas
-      if ((r < 8 && c < 8) || (r < 8 && c >= moduleCount - 8) || (r >= moduleCount - 8 && c < 8)) continue;
+// ─── Arka Plan Kaldırma ─────────────────────────────────
+// Kenarlardan başlayarak sadece arka planla bağlantılı benzer renkleri siler;
+// nesnenin içindeki benzer renkler (ör. beyaz gömlek) korunur. Kenarlar yumuşatılır.
+function renderImgRemoveBg(workspace) {
+  imgToolShell(workspace, {
+    btnId: 'removeBgBtn', button: '✨ Arka Planı Kaldır',
+    info: 'Düz veya tek renkli arka planlar (ürün fotoğrafı, logo, imza, beyaz fon) için tasarlanmıştır. Arka plan kenarlardan algılanır; nesnenin içindeki benzer renkler <strong>silinmez</strong>.',
+    inputs: `<div style="margin-top:1rem;">${rangeInput('bgThreshold', 'Hassasiyet (arka plan rengine ne kadar benzerse silinsin)', 5, 120, 40)}</div>`,
+    extra: '<div id="bgResult"></div>',
+  });
+  bindRange('bgThreshold');
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: false, icon: '✨', title: 'Resim Seçin',
+    subtitle: 'Arka planını kaldırmak istediğiniz resmi seçin', formats: ['JPG', 'PNG', 'WEBP'],
+    onFiles: files => { $('removeBgBtn').disabled = !files.length; }
+  });
+  $('removeBgBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const thr = parseInt($('bgThreshold').value);
+    runTask('Arka plan kaldırılıyor...', async () => {
+      const bmp = await decodeImage(file);
+      const c = makeCanvas(bmp.width, bmp.height);
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, 0);
+      updateProgress(30, 'Arka plan algılanıyor...', `${c.width}×${c.height}`);
+      await sleep(20);
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      removeBackgroundFlood(img, thr);
+      ctx.putImageData(img, 0, 0);
+      updateProgress(90, 'Kaydediliyor...', '');
+      const blob = await canvasToBlob(c, 'image/png');
+      $('bgResult').innerHTML = `<div class="canvas-preview" style="background:repeating-conic-gradient(#ccc 0 25%,#fff 0 50%) 0/20px 20px;"><img src="${URL.createObjectURL(blob)}" alt="Sonuç" style="max-width:100%"></div>`;
+      showSuccessOverlay(blob, baseName(file.name) + '_arkaplansiz.png', `Arka plan kaldırıldı (${formatFileSize(blob.size)})`);
+    });
+  });
+}
 
-      // Generate deterministic pattern from text
-      const val = Math.abs((hash * (r * moduleCount + c + 1) * 31) % 100);
-      if (val < 45) {
-        ctx.fillRect(c * moduleSize, r * moduleSize, moduleSize, moduleSize);
+function removeBackgroundFlood(img, thr) {
+  const { width: w, height: h, data: d } = img;
+  // Kenar piksellerinden arka plan rengini bul (en sık görülen renk kümesi)
+  const buckets = new Map();
+  const sample = (x, y) => { const o = (y * w + x) * 4; const k = (d[o] >> 4) << 8 | (d[o + 1] >> 4) << 4 | (d[o + 2] >> 4); buckets.set(k, (buckets.get(k) || 0) + 1); };
+  for (let x = 0; x < w; x += 2) { sample(x, 0); sample(x, h - 1); }
+  for (let y = 0; y < h; y += 2) { sample(0, y); sample(w - 1, y); }
+  let best = 0, bestK = 0; buckets.forEach((v, k) => { if (v > best) { best = v; bestK = k; } });
+  const br = ((bestK >> 8) & 15) * 16 + 8, bg = ((bestK >> 4) & 15) * 16 + 8, bb = (bestK & 15) * 16 + 8;
+  const dist = o => Math.abs(d[o] - br) + Math.abs(d[o + 1] - bg) + Math.abs(d[o + 2] - bb);
+  const limit = thr * 3, soft = limit * 1.6;
+  const mark = new Uint8Array(w * h); // 1 = arka plan
+  const stack = new Int32Array(w * h); let sp = 0;
+  const pushIf = i => { if (!mark[i] && d[i * 4 + 3] > 0 && dist(i * 4) <= limit) { mark[i] = 1; stack[sp++] = i; } else if (!mark[i] && d[i * 4 + 3] === 0) { mark[i] = 1; stack[sp++] = i; } };
+  for (let x = 0; x < w; x++) { pushIf(x); pushIf((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { pushIf(y * w); pushIf(y * w + w - 1); }
+  while (sp) {
+    const i = stack[--sp], x = i % w, y = (i / w) | 0;
+    if (x > 0) pushIf(i - 1); if (x < w - 1) pushIf(i + 1);
+    if (y > 0) pushIf(i - w); if (y < h - 1) pushIf(i + w);
+  }
+  for (let i = 0; i < w * h; i++) {
+    if (mark[i]) { d[i * 4 + 3] = 0; continue; }
+    // Arka plana komşu kenar pikselleri yumuşat (kenar tırtıklarını azaltır)
+    const x = i % w, y = (i / w) | 0;
+    const nb = (x > 0 && mark[i - 1]) || (x < w - 1 && mark[i + 1]) || (y > 0 && mark[i - w]) || (y < h - 1 && mark[i + w]);
+    if (nb) {
+      const dd = dist(i * 4);
+      if (dd < soft) d[i * 4 + 3] = Math.round(d[i * 4 + 3] * Math.max(0.15, (dd - limit) / (soft - limit)));
+    }
+  }
+}
+
+// ─── Resim Sıkıştırma ───────────────────────────────────
+function renderImgCompress(workspace) {
+  imgToolShell(workspace, {
+    btnId: 'compressImgBtn', button: '📦 Sıkıştır',
+    inputs: `<div style="margin-top:1rem;">${rangeInput('imgQuality', '📦 Kalite', 10, 95, 70, '%')}
+      <div class="tool-input-group">
+        <label class="tool-label">📐 En Büyük Kenar</label>
+        <select class="tool-select" id="imgMaxSide">
+          <option value="0">Orijinal boyut</option>
+          <option value="2560">2560 px</option>
+          <option value="1920" selected>1920 px (önerilen)</option>
+          <option value="1280">1280 px</option>
+          <option value="800">800 px</option>
+        </select>
+      </div></div>`,
+    info: 'Birden fazla resim seçerseniz hepsi tek ZIP dosyasında verilir. Şeffaf PNG\'ler beyaz zeminle JPG\'ye çevrilir. Sıkıştırılmış hali daha büyük çıkarsa orijinal korunur.',
+  });
+  bindRange('imgQuality', '%');
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: true, icon: '📦', title: 'Resim Seçin',
+    subtitle: 'Sıkıştırmak istediğiniz resimleri seçin', formats: ['JPG', 'PNG', 'WEBP', 'BMP'],
+    onFiles: files => { $('compressImgBtn').disabled = !files.length; }
+  });
+  $('compressImgBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (!files.length) return;
+    const q = parseInt($('imgQuality').value) / 100, maxSide = parseInt($('imgMaxSide').value);
+    runTask('Resimler sıkıştırılıyor...', async () => {
+      let before = 0, after = 0, kept = 0;
+      const outputs = await processImages(files, async f => {
+        const bmp = await decodeImage(f);
+        const s = maxSide ? Math.min(1, maxSide / Math.max(bmp.width, bmp.height)) : 1;
+        const c = makeCanvas(bmp.width * s, bmp.height * s);
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bmp, 0, 0, c.width, c.height);
+        let blob = await canvasToBlob(c, 'image/jpeg', q), name = baseName(f.name) + '_sikistirilmis.jpg';
+        if (blob.size >= f.size && s === 1) { blob = f; name = f.name; kept++; }
+        before += f.size; after += blob.size;
+        return { name, blob };
+      }, 'sikistirilmis_resimler.zip', 'Sıkıştırılıyor');
+      const pct = Math.max(0, (before - after) / before * 100).toFixed(0);
+      const keptNote = kept ? ` · ${kept} resim zaten optimize olduğu için orijinali korundu` : '';
+      await deliverOutputs(outputs, 'sikistirilmis_resimler.zip', kept === outputs.length && outputs.length === 1
+        ? `Bu resim zaten optimize; sıkıştırılmış hali daha büyük çıktığı için orijinali korundu (${formatFileSize(before)}). Daha küçük boyut için "En Büyük Kenar" değerini düşürün.`
+        : `${formatFileSize(before)} → ${formatFileSize(after)} (%${pct} küçüldü${outputs.length > 1 ? ', ' + outputs.length + ' resim ZIP içinde' : ''})${keptNote}`);
+    });
+  });
+}
+
+// ─── Format Dönüştürme (JPG↔PNG, WEBP↔PNG) ──────────────
+function renderImgJpgPng(workspace) { renderImgFormatConverter(workspace, 'JPG', 'PNG'); }
+function renderImgWebpPng(workspace) { renderImgFormatConverter(workspace, 'WEBP', 'PNG'); }
+
+function renderImgFormatConverter(workspace, formatA, formatB) {
+  imgToolShell(workspace, {
+    btnId: 'convertImgBtn', button: '🔄 Dönüştür',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔄 Hedef Format</label>
+        <select class="tool-select" id="targetFormat">
+          <option value="${formatB.toLowerCase()}">${formatA} → ${formatB}</option>
+          <option value="${formatA.toLowerCase()}">${formatB} → ${formatA}</option>
+        </select>
+      </div>`,
+    info: 'Birden fazla resim seçerseniz sonuçlar tek ZIP dosyasında verilir. JPG\'ye çevrilen şeffaf resimlere beyaz zemin eklenir.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: true, icon: '🔄', title: 'Resim Seçin',
+    subtitle: 'Dönüştürmek istediğiniz resimleri seçin', formats: [formatA, formatB],
+    onFiles: files => {
+      $('convertImgBtn').disabled = !files.length;
+      // Seçilen dosya zaten hedef formattaysa yönü otomatik çevir
+      if (files.length && extOf(files[0].name).replace('jpeg', 'jpg') === formatB.toLowerCase()) $('targetFormat').value = formatA.toLowerCase();
+    }
+  });
+  $('convertImgBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (!files.length) return;
+    const target = $('targetFormat').value;
+    const mime = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }[target];
+    runTask('Dönüştürülüyor...', async () => {
+      const outputs = await processImages(files, async f => {
+        const bmp = await decodeImage(f);
+        const c = makeCanvas(bmp.width, bmp.height);
+        const ctx = c.getContext('2d');
+        if (target === 'jpg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
+        ctx.drawImage(bmp, 0, 0);
+        const blob = await canvasToBlob(c, mime, 0.92);
+        if (target === 'webp' && blob.type !== 'image/webp') throw new Error('Tarayıcınız WEBP kaydetmeyi desteklemiyor.');
+        return { name: `${baseName(f.name)}.${target}`, blob };
+      }, `donusturulmus_${target}.zip`, 'Dönüştürülüyor');
+      await deliverOutputs(outputs, `donusturulmus_${target}.zip`);
+    });
+  });
+}
+
+// ─── Yeniden Boyutlandırma ──────────────────────────────
+function renderImgResize(workspace) {
+  imgToolShell(workspace, {
+    btnId: 'resizeBtn', button: '📐 Yeniden Boyutlandır',
+    inputs: `<div id="resizeControls" style="display:none;margin-top:1rem;">
+      <div class="tool-input-group"><label class="tool-label">📐 Genişlik (px)</label><input type="number" class="tool-input" id="resizeWidth" min="1"></div>
+      <div class="tool-input-group"><label class="tool-label">📐 Yükseklik (px)</label><input type="number" class="tool-input" id="resizeHeight" min="1"></div>
+      <div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:1rem;">
+        <input type="checkbox" id="keepRatio" checked style="accent-color:var(--accent-indigo);">
+        <label for="keepRatio" style="font-size:0.78rem;color:var(--text-secondary);">En-boy oranını koru</label>
+      </div></div>`,
+  });
+  let ow = 0, oh = 0;
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: false, icon: '📐', title: 'Resim Seçin',
+    subtitle: 'Boyutlandırmak istediğiniz resmi seçin', formats: ['JPG', 'PNG', 'WEBP'],
+    onFiles: async files => {
+      $('resizeBtn').disabled = true; $('resizeControls').style.display = 'none';
+      if (!files.length) return;
+      try {
+        const bmp = await decodeImage(files[0]);
+        ow = bmp.width; oh = bmp.height;
+        $('resizeWidth').value = ow; $('resizeHeight').value = oh;
+        $('resizeControls').style.display = 'block'; $('resizeBtn').disabled = false;
+      } catch (e) { showToast('❌ ' + e.message, true); }
+    }
+  });
+  $('resizeWidth').addEventListener('input', () => { if ($('keepRatio').checked && ow && $('resizeWidth').value) $('resizeHeight').value = Math.max(1, Math.round(parseInt($('resizeWidth').value) * oh / ow)); });
+  $('resizeHeight').addEventListener('input', () => { if ($('keepRatio').checked && oh && $('resizeHeight').value) $('resizeWidth').value = Math.max(1, Math.round(parseInt($('resizeHeight').value) * ow / oh)); });
+  $('resizeBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    const nw = parseInt($('resizeWidth').value), nh = parseInt($('resizeHeight').value);
+    if (!file) return;
+    if (!(nw > 0 && nh > 0)) return showToast('⚠️ Geçerli genişlik ve yükseklik girin', true);
+    if (nw * nh > 16384 * 16384 / 2) return showToast('⚠️ Bu boyut çok büyük', true);
+    runTask('Yeniden boyutlandırılıyor...', async () => {
+      const bmp = await decodeImage(file);
+      // Çok küçültmede kalite için adım adım küçült
+      let src = bmp, sw = bmp.width, sh = bmp.height;
+      while (sw / 2 > nw && sh / 2 > nh) {
+        const t = makeCanvas(sw / 2, sh / 2); t.getContext('2d').drawImage(src, 0, 0, t.width, t.height);
+        src = t; sw = t.width; sh = t.height;
       }
-    }
-  }
-
-  // Timing patterns
-  for (let i = 8; i < moduleCount - 8; i++) {
-    if (i % 2 === 0) {
-      ctx.fillRect(i * moduleSize, 6 * moduleSize, moduleSize, moduleSize);
-      ctx.fillRect(6 * moduleSize, i * moduleSize, moduleSize, moduleSize);
-    }
-  }
+      const out = outputTypeFor(file);
+      const c = makeCanvas(nw, nh);
+      const ctx = c.getContext('2d'); ctx.imageSmoothingQuality = 'high';
+      if (out.mime === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, nw, nh); }
+      ctx.drawImage(src, 0, 0, nw, nh);
+      const blob = await canvasToBlob(c, out.mime, out.quality);
+      showSuccessOverlay(blob, `${baseName(file.name)}_${nw}x${nh}.${out.ext}`, `${ow}×${oh} → ${nw}×${nh} (${formatFileSize(blob.size)})`);
+    });
+  });
 }
 
-function drawFinderPattern(ctx, x, y, moduleSize) {
-  // Outer border
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(x, y, moduleSize * 7, moduleSize * 7);
-  // Inner white
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(x + moduleSize, y + moduleSize, moduleSize * 5, moduleSize * 5);
-  // Inner black
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(x + moduleSize * 2, y + moduleSize * 2, moduleSize * 3, moduleSize * 3);
+// ─── Toplu İşleme ───────────────────────────────────────
+function renderImgBatch(workspace) {
+  imgToolShell(workspace, {
+    btnId: 'batchBtn', button: '📚 Toplu İşle',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔧 İşlem Seçin</label>
+        <select class="tool-select" id="batchOp">
+          <option value="compress">Sıkıştır (JPEG %70)</option>
+          <option value="resize50">%50 Küçült</option>
+          <option value="resize25">%25 Küçült</option>
+          <option value="max1920">En büyük kenar 1920 px</option>
+          <option value="topng">PNG'ye Dönüştür</option>
+          <option value="tojpg">JPG'ye Dönüştür</option>
+          <option value="towebp">WEBP'ye Dönüştür</option>
+          <option value="gray">Siyah-Beyaz Yap</option>
+        </select>
+      </div>`,
+    info: 'Tüm sonuçlar tek bir ZIP dosyasında indirilir (telefonlar art arda çok sayıda indirmeyi engellediği için).',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: true, icon: '📚', title: 'Resimleri Seçin',
+    subtitle: 'Toplu işlemek istediğiniz resimleri seçin', formats: ['JPG', 'PNG', 'WEBP', 'BMP'],
+    onFiles: files => { $('batchBtn').disabled = !files.length; }
+  });
+  $('batchBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (!files.length) return;
+    const op = $('batchOp').value;
+    runTask('Toplu işleniyor...', async () => {
+      const outputs = await processImages(files, async f => {
+        const bmp = await decodeImage(f);
+        let s = op === 'resize50' ? 0.5 : op === 'resize25' ? 0.25 : op === 'max1920' ? Math.min(1, 1920 / Math.max(bmp.width, bmp.height)) : 1;
+        const c = makeCanvas(bmp.width * s, bmp.height * s);
+        const ctx = c.getContext('2d'); ctx.imageSmoothingQuality = 'high';
+        let out = outputTypeFor(f);
+        if (op === 'compress' || op === 'tojpg') out = { mime: 'image/jpeg', ext: 'jpg', quality: op === 'compress' ? 0.7 : 0.92 };
+        if (op === 'topng') out = { mime: 'image/png', ext: 'png' };
+        if (op === 'towebp') out = { mime: 'image/webp', ext: 'webp', quality: 0.85 };
+        if (out.mime === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
+        if (op === 'gray') ctx.filter = 'grayscale(1)';
+        ctx.drawImage(bmp, 0, 0, c.width, c.height);
+        return { name: `${baseName(f.name)}.${out.ext}`, blob: await canvasToBlob(c, out.mime, out.quality) };
+      }, 'toplu_islem.zip', 'İşleniyor');
+      if (outputs.length > 1 || files.length > 1) {
+        updateProgress(96, 'ZIP hazırlanıyor...', '');
+        const zip = await makeZip(outputs);
+        showSuccessOverlay(zip, 'toplu_islem.zip', `${outputs.length} resim işlendi, tek ZIP içinde (${formatFileSize(zip.size)})`);
+      } else await deliverOutputs(outputs, 'toplu_islem.zip');
+    });
+  });
 }
 
+// ─── Döndürme ───────────────────────────────────────────
+function renderImgRotate(workspace) {
+  imgToolShell(workspace, {
+    btnId: 'rotateImgBtn', button: '🔄 Döndür',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔄 Döndürme</label>
+        <select class="tool-select" id="imgRotateAngle">
+          <option value="90">90° Saat Yönünde</option>
+          <option value="180">180°</option>
+          <option value="270">90° Saat Yönü Tersine</option>
+          <option value="flipH">Yatay Çevir (ayna)</option>
+          <option value="flipV">Dikey Çevir</option>
+        </select>
+      </div>`,
+    info: 'Birden fazla resim seçebilirsiniz; orijinal format (JPG/PNG/WEBP) korunur.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: true, icon: '🔄', title: 'Resim Seçin',
+    subtitle: 'Döndürmek istediğiniz resimleri seçin', formats: ['JPG', 'PNG', 'WEBP'],
+    onFiles: files => { $('rotateImgBtn').disabled = !files.length; }
+  });
+  $('rotateImgBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (!files.length) return;
+    const a = $('imgRotateAngle').value;
+    runTask('Döndürülüyor...', async () => {
+      const outputs = await processImages(files, async f => {
+        const bmp = await decodeImage(f);
+        const swap = a === '90' || a === '270';
+        const c = makeCanvas(swap ? bmp.height : bmp.width, swap ? bmp.width : bmp.height);
+        const ctx = c.getContext('2d');
+        const out = outputTypeFor(f);
+        if (out.mime === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
+        if (a === '90') { ctx.translate(c.width, 0); ctx.rotate(Math.PI / 2); }
+        else if (a === '180') { ctx.translate(c.width, c.height); ctx.rotate(Math.PI); }
+        else if (a === '270') { ctx.translate(0, c.height); ctx.rotate(-Math.PI / 2); }
+        else if (a === 'flipH') { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
+        else if (a === 'flipV') { ctx.translate(0, c.height); ctx.scale(1, -1); }
+        ctx.drawImage(bmp, 0, 0);
+        return { name: `${baseName(f.name)}_dondurulmus.${out.ext}`, blob: await canvasToBlob(c, out.mime, out.quality) };
+      }, 'dondurulmus.zip', 'Döndürülüyor');
+      await deliverOutputs(outputs, 'dondurulmus.zip');
+    });
+  });
+}
+
+// ─── Filigran ───────────────────────────────────────────
+function renderImgWatermark(workspace) {
+  imgToolShell(workspace, {
+    btnId: 'imgWmBtn', button: '💧 Filigran Ekle',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">💧 Filigran Metni</label>
+        <input type="text" class="tool-input" id="imgWatermarkText" placeholder="Filigran metni girin">
+      </div>
+      ${rangeInput('imgWatermarkOpacity', 'Saydamlık', 5, 90, 35, '%')}
+      <div class="tool-input-group">
+        <label class="tool-label">Konum</label>
+        <select class="tool-select" id="imgWatermarkPos">
+          <option value="center">Orta</option><option value="topleft">Sol Üst</option><option value="topright">Sağ Üst</option>
+          <option value="bottomleft">Sol Alt</option><option value="bottomright" selected>Sağ Alt</option><option value="tile">Tekrarlı (Döşeme)</option>
+        </select>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">Renk</label>
+        <select class="tool-select" id="imgWatermarkColor">
+          <option value="#ffffff">Beyaz (gölgeli)</option><option value="#000000">Siyah</option><option value="#e11d48">Kırmızı</option>
+        </select>
+      </div>`,
+    info: 'Birden fazla resim seçebilirsiniz; orijinal format korunur.',
+  });
+  bindRange('imgWatermarkOpacity', '%');
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: 'image/*', multiple: true, icon: '💧', title: 'Resim Seçin',
+    subtitle: 'Filigran eklemek istediğiniz resimleri seçin', formats: ['JPG', 'PNG', 'WEBP'],
+    onFiles: files => { $('imgWmBtn').disabled = !files.length; }
+  });
+  $('imgWmBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    const text = $('imgWatermarkText').value.trim();
+    if (!files.length) return;
+    if (!text) return showToast('⚠️ Filigran metni girin', true);
+    const opacity = parseInt($('imgWatermarkOpacity').value) / 100, pos = $('imgWatermarkPos').value, color = $('imgWatermarkColor').value;
+    runTask('Filigran ekleniyor...', async () => {
+      const outputs = await processImages(files, async f => {
+        const bmp = await decodeImage(f);
+        const c = makeCanvas(bmp.width, bmp.height);
+        const ctx = c.getContext('2d');
+        const out = outputTypeFor(f);
+        ctx.drawImage(bmp, 0, 0);
+        const W = c.width, H = c.height;
+        let fs = Math.max(14, Math.min(W, H) / (pos === 'tile' ? 14 : 12));
+        ctx.font = `bold ${fs}px Inter, Arial, sans-serif`;
+        while (ctx.measureText(text).width > W * 0.85 && fs > 10) { fs -= 2; ctx.font = `bold ${fs}px Inter, Arial, sans-serif`; }
+        ctx.globalAlpha = opacity; ctx.fillStyle = color; ctx.textBaseline = 'middle';
+        if (color === '#ffffff') { ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = fs / 8; }
+        const tw = ctx.measureText(text).width, m = fs * 0.8;
+        if (pos === 'tile') {
+          ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(-Math.PI / 6);
+          const R = Math.hypot(W, H);
+          for (let y = -R; y < R; y += fs * 3.5) for (let x = -R; x < R; x += tw + fs * 2.5) ctx.fillText(text, x + ((y / (fs * 3.5)) % 2 ? (tw + fs * 2.5) / 2 : 0), y);
+          ctx.restore();
+        } else {
+          const xy = { center: [(W - tw) / 2, H / 2], topleft: [m, m + fs / 2], topright: [W - tw - m, m + fs / 2], bottomleft: [m, H - m - fs / 2], bottomright: [W - tw - m, H - m - fs / 2] }[pos];
+          ctx.fillText(text, xy[0], xy[1]);
+        }
+        return { name: `${baseName(f.name)}_filigranli.${out.ext}`, blob: await canvasToBlob(c, out.mime, out.quality) };
+      }, 'filigranli.zip', 'Filigran ekleniyor');
+      await deliverOutputs(outputs, 'filigranli.zip');
+    });
+  });
+}
+
+// ─── QR Kod (gerçek, telefonla okunabilir) ──────────────
+function renderQrGenerate(workspace) {
+  workspace.innerHTML = `
+    <div class="tool-input-group">
+      <label class="tool-label">📱 QR Kod İçeriği</label>
+      <textarea class="tool-input" id="qrText" rows="3" placeholder="URL, metin, telefon numarası, Wi-Fi bilgisi..."></textarea>
+    </div>
+    ${rangeInput('qrSize', '📐 Boyut (px)', 128, 1024, 512)}
+    <div class="tool-input-group">
+      <label class="tool-label">🛡️ Hata Düzeltme</label>
+      <select class="tool-select" id="qrEcc">
+        <option value="L">Düşük (daha sade kod)</option><option value="M" selected>Orta (önerilen)</option>
+        <option value="Q">Yüksek</option><option value="H">En yüksek (üzerine logo/kir olsa da okunur)</option>
+      </select>
+    </div>
+    <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="qrBtn">📱 QR Kod Oluştur</button></div>
+    <div id="qrResult"></div>`;
+  bindRange('qrSize');
+  $('qrBtn').addEventListener('click', async () => {
+    const text = $('qrText').value.trim();
+    if (!text) return showToast('⚠️ QR kod içeriği girin', true);
+    try {
+      await loadLib('qrcode');
+      qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
+      const qr = qrcode(0, $('qrEcc').value);
+      qr.addData(text, 'Byte'); qr.make();
+      const n = qr.getModuleCount(), quiet = 4, size = parseInt($('qrSize').value);
+      const cell = Math.max(1, Math.floor(size / (n + quiet * 2)));
+      const px = cell * (n + quiet * 2);
+      const c = makeCanvas(px, px), ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, px, px); ctx.fillStyle = '#000';
+      for (let r = 0; r < n; r++) for (let col = 0; col < n; col++) if (qr.isDark(r, col)) ctx.fillRect((col + quiet) * cell, (r + quiet) * cell, cell, cell);
+      $('qrResult').innerHTML = `<div class="canvas-preview" style="margin-top:1rem;background:#fff;"></div>
+        <div class="tool-btn-row"><button class="tool-btn tool-btn-success" id="downloadQr">📥 QR Kodu İndir (PNG)</button></div>`;
+      c.style.maxWidth = '100%'; c.style.imageRendering = 'pixelated';
+      $('qrResult').querySelector('.canvas-preview').appendChild(c);
+      $('downloadQr').addEventListener('click', async () => { downloadBlob(await canvasToBlob(c), 'qrkod.png'); showToast('📥 QR kod indirildi'); });
+    } catch (e) {
+      showToast('❌ ' + (/overflow|length/i.test(e.message || e) ? 'Metin QR kod için çok uzun.' : (e.message || e)), true);
+    }
+  });
+}
+
+// ─── Barkod (gerçek Code128 / Code39 / EAN-13) ──────────
 function renderBarcodeGenerate(workspace) {
   workspace.innerHTML = `
     <div class="tool-input-group">
@@ -3431,264 +2213,149 @@ function renderBarcodeGenerate(workspace) {
     <div class="tool-input-group">
       <label class="tool-label">Barkod Türü</label>
       <select class="tool-select" id="barcodeType">
-        <option value="code128">Code 128</option>
-        <option value="code39">Code 39</option>
+        <option value="code128">Code 128 (harf + rakam, en yaygın)</option>
+        <option value="code39">Code 39 (büyük harf + rakam)</option>
+        <option value="ean13">EAN-13 (ürün barkodu, 12-13 rakam)</option>
       </select>
     </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="barcodeBtn">📊 Barkod Oluştur</button>
-    </div>
+    <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="barcodeBtn">📊 Barkod Oluştur</button></div>
     <div id="barcodeResult"></div>`;
-
-  $('barcodeBtn').addEventListener('click', () => {
-    const text = $('barcodeText').value.trim();
-    if (!text) { showToast('⚠️ Barkod içeriği girin', true); return; }
-
-    const canvas = document.createElement('canvas');
-    const barWidth = 2;
-    const height = 80;
-    const padding = 20;
-
-    // Generate Code 128 style barcode
-    const bars = generateBarcode(text);
-    canvas.width = bars.length * barWidth + padding * 2;
-    canvas.height = height + padding * 2 + 20;
-    const ctx = canvas.getContext('2d');
-
-    // White background
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    // Draw bars
-    ctx.fillStyle = '#000000';
-    for (let i = 0; i < bars.length; i++) {
-      if (bars[i]) {
-        ctx.fillRect(padding + i * barWidth, padding, barWidth, height);
-      }
-    }
-
-    // Draw text below
-    ctx.font = '12px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(text, canvas.width / 2, height + padding + 16);
-
-    const resultDiv = $('barcodeResult');
-    resultDiv.innerHTML = `<div class="canvas-preview" style="margin-top:1rem;background:#fff;"></div>
-      <div class="tool-btn-row">
-        <button class="tool-btn tool-btn-success" id="downloadBarcode">📥 Barkod İndir</button>
-      </div>`;
-
-    resultDiv.querySelector('.canvas-preview').appendChild(canvas);
-
-    $('downloadBarcode').addEventListener('click', () => {
-      canvas.toBlob(blob => {
-        downloadBlob(blob, 'barcode.png');
-        showToast('📥 Barkod indirildi');
-      }, 'image/png');
-    });
+  $('barcodeBtn').addEventListener('click', async () => {
+    let text = $('barcodeText').value.trim();
+    const type = $('barcodeType').value;
+    if (!text) return showToast('⚠️ Barkod içeriği girin', true);
+    try {
+      await loadLib('barcode');
+      const fmt = { code128: 'CODE128', code39: 'CODE39', ean13: 'EAN13' }[type];
+      if (type === 'code39') text = text.toLocaleUpperCase('tr-TR').replace(/İ/g, 'I');
+      if (type === 'code39' && !/^[0-9A-Z \-.$/+%]+$/.test(text)) throw new Error('Code 39 sadece A-Z, 0-9 ve - . $ / + % boşluk karakterlerini destekler (Türkçe harf yok).');
+      if (type === 'ean13' && !/^\d{12,13}$/.test(text)) throw new Error('EAN-13 için 12 veya 13 haneli rakam girin.');
+      if (type === 'code128' && /[^\x00-\x7F]/.test(text)) throw new Error('Code 128 Türkçe karakter (ç, ğ, ı, ö, ş, ü) desteklemez.');
+      const c = document.createElement('canvas');
+      let valid = true;
+      JsBarcode(c, text, { format: fmt, width: 3, height: 120, margin: 20, fontSize: 22, background: '#ffffff', valid: v => { valid = v; } });
+      if (!valid) throw new Error('Bu içerik seçilen barkod türü için geçersiz (EAN-13\'te son hane kontrol hanesidir).');
+      $('barcodeResult').innerHTML = `<div class="canvas-preview" style="margin-top:1rem;background:#fff;"></div>
+        <div class="tool-btn-row"><button class="tool-btn tool-btn-success" id="downloadBarcode">📥 Barkod İndir (PNG)</button></div>`;
+      c.style.maxWidth = '100%';
+      $('barcodeResult').querySelector('.canvas-preview').appendChild(c);
+      $('downloadBarcode').addEventListener('click', async () => { downloadBlob(await canvasToBlob(c), `barkod_${text.replace(/[^\w-]/g, '_')}.png`); showToast('📥 Barkod indirildi'); });
+    } catch (e) { showToast('❌ ' + (e.message || e), true); }
   });
 }
 
-function generateBarcode(text) {
-  // Simplified Code 128 style barcode
-  const bars = [];
-  // Start pattern
-  bars.push(1,1,0,1,0,0,1,0,0,1,1);
 
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    // Generate a deterministic bar pattern for each character
-    for (let b = 0; b < 11; b++) {
-      bars.push((code >> (b % 7)) & 1);
-    }
-    bars.push(0); // separator
-  }
+// ═══════════════════════════════════════════════════════════
+// METİN ARAÇLARI
+// ═══════════════════════════════════════════════════════════
 
-  // Stop pattern
-  bars.push(1,1,0,0,0,1,1,1,0,1,0,1,1);
-  return bars;
+function copyText(text, btn) {
+  const done = () => {
+    if (btn) { const old = btn.textContent; btn.classList.add('copied'); btn.textContent = '✅ Kopyalandı'; setTimeout(() => { btn.classList.remove('copied'); btn.textContent = old; }, 2000); }
+    else showToast('📋 Kopyalandı');
+  };
+  const fallback = () => {
+    const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { showToast('❌ Kopyalanamadı', true); }
+    document.body.removeChild(ta);
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done).catch(fallback);
+  else fallback();
 }
 
-// ═══════════════════════════════════════════════════════════
-// TEXT TOOL RENDERERS
-// ═══════════════════════════════════════════════════════════
-
-function renderTextUppercase(workspace) {
+function textToolShell(workspace, { label, placeholder, buttons = '', options = '', rows = 6, mono = false }) {
   workspace.innerHTML = `
     <div class="tool-input-group">
-      <label class="tool-label">📝 Metninizi Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="Büyük harfe çevirmek istediğiniz metni yazın..." rows="6"></textarea>
+      <label class="tool-label">${label}</label>
+      <textarea class="tool-textarea" id="textInput" placeholder="${placeholder}" rows="${rows}" ${mono ? 'style="font-family:Consolas,Monaco,monospace;font-size:0.78rem;" spellcheck="false"' : ''}></textarea>
     </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="transformBtn">🔠 Büyük Harfe Çevir</button>
-      <button class="copy-btn" id="copyResultBtn" style="display:none;">📋 Kopyala</button>
-    </div>
+    ${options}
+    ${buttons ? `<div class="tool-btn-row">${buttons}</div>` : ''}
     <div id="textResult"></div>`;
+}
 
+function renderTextUppercase(workspace) {
+  textToolShell(workspace, { label: '📝 Metninizi Girin', placeholder: 'Büyük harfe çevirmek istediğiniz metni yazın...', buttons: '<button class="tool-btn tool-btn-primary" id="transformBtn">🔠 Büyük Harfe Çevir</button>' });
   $('transformBtn').addEventListener('click', () => {
     const text = $('textInput').value;
-    if (!text.trim()) { showToast('⚠️ Metin girin', true); return; }
-
-    const result = text.toUpperCase();
+    if (!text.trim()) return showToast('⚠️ Metin girin', true);
+    const result = text.toLocaleUpperCase('tr-TR'); // i→İ, ı→I doğru çevrilir
     $('textInput').value = result;
-
     showTextResult('textResult', result);
     showToast('✅ Metin büyük harfe çevrildi');
   });
 }
 
 function renderTextLowercase(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">📝 Metninizi Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="Küçük harfe çevirmek istediğiniz metni yazın..." rows="6"></textarea>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="transformBtn">🔡 Küçük Harfe Çevir</button>
-    </div>
-    <div id="textResult"></div>`;
-
+  textToolShell(workspace, { label: '📝 Metninizi Girin', placeholder: 'Küçük harfe çevirmek istediğiniz metni yazın...', buttons: '<button class="tool-btn tool-btn-primary" id="transformBtn">🔡 Küçük Harfe Çevir</button>' });
   $('transformBtn').addEventListener('click', () => {
     const text = $('textInput').value;
-    if (!text.trim()) { showToast('⚠️ Metin girin', true); return; }
-
-    const result = text.toLowerCase();
+    if (!text.trim()) return showToast('⚠️ Metin girin', true);
+    const result = text.toLocaleLowerCase('tr-TR'); // I→ı, İ→i doğru çevrilir
     $('textInput').value = result;
-
     showTextResult('textResult', result);
     showToast('✅ Metin küçük harfe çevrildi');
   });
 }
 
+function statsHtml(items) {
+  return `<div class="tool-result"><div class="tool-result-stats">${items.map(([l, v]) => `<div class="stat-item"><span class="stat-label">${l}</span><span class="stat-value">${v.toLocaleString('tr-TR')}</span></div>`).join('')}</div></div>`;
+}
+
 function renderTextWordCount(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">📝 Metninizi Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="Kelime saymak istediğiniz metni yazın..." rows="6"></textarea>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="countBtn">🔢 Say</button>
-    </div>
-    <div id="textResult"></div>`;
-
-  const countAndShow = () => {
-    const text = $('textInput').value;
-    const words = text.trim() ? text.trim().split(/\s+/).length : 0;
-    const chars = text.length;
-    const charsNoSpace = text.replace(/\s/g, '').length;
-    const sentences = text.trim() ? text.split(/[.!?]+/).filter(s => s.trim()).length : 0;
-    const paragraphs = text.trim() ? text.split(/\n\s*\n/).filter(p => p.trim()).length : 0;
-    const lines = text.trim() ? text.split('\n').length : 0;
-
-    $('textResult').innerHTML = `
-      <div class="tool-result">
-        <div class="tool-result-stats">
-          <div class="stat-item">
-            <span class="stat-label">Kelime</span>
-            <span class="stat-value">${words}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Karakter</span>
-            <span class="stat-value">${chars}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Boşluksuz</span>
-            <span class="stat-value">${charsNoSpace}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Cümle</span>
-            <span class="stat-value">${sentences}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Paragraf</span>
-            <span class="stat-value">${paragraphs}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Satır</span>
-            <span class="stat-value">${lines}</span>
-          </div>
-        </div>
-      </div>`;
+  textToolShell(workspace, { label: '📝 Metninizi Girin', placeholder: 'Kelime saymak istediğiniz metni yazın veya yapıştırın...', buttons: '<button class="tool-btn tool-btn-primary" id="countBtn">🔢 Say</button>' });
+  const run = () => {
+    const text = $('textInput').value, t = text.trim();
+    const words = t ? (t.match(/[\p{L}\p{N}][\p{L}\p{N}'’\-]*/gu) || []).length : 0;
+    const sentences = t ? t.split(/(?<=[.!?…])\s+|\n+/).filter(s => /[\p{L}\p{N}]/u.test(s)).length : 0;
+    const paragraphs = t ? t.split(/\n\s*\n/).filter(p => p.trim()).length : 0;
+    const lines = t ? text.replace(/\n+$/, '').split('\n').length : 0;
+    const minutes = Math.max(words ? 1 : 0, Math.round(words / 200));
+    $('textResult').innerHTML = statsHtml([['Kelime', words], ['Karakter', [...text].length], ['Boşluksuz', [...text.replace(/\s/g, '')].length], ['Cümle', sentences], ['Paragraf', paragraphs], ['Satır', lines], ['Okuma (dk)', minutes]]);
   };
-
-  $('textInput').addEventListener('input', countAndShow);
-  $('countBtn').addEventListener('click', countAndShow);
+  $('textInput').addEventListener('input', run);
+  $('countBtn').addEventListener('click', run);
+  run();
 }
 
 function renderTextCharCount(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">📝 Metninizi Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="Karakter saymak istediğiniz metni yazın..." rows="6"></textarea>
-    </div>
-    <div id="textResult"></div>`;
-
-  $('textInput').addEventListener('input', () => {
-    const text = $('textInput').value;
-    const total = text.length;
-    const noSpace = text.replace(/\s/g, '').length;
-    const letters = (text.match(/[a-zA-ZçÇğĞıİöÖşŞüÜ]/g) || []).length;
-    const digits = (text.match(/\d/g) || []).length;
-    const special = total - noSpace - letters - digits + (total - noSpace);
-
-    $('textResult').innerHTML = `
-      <div class="tool-result">
-        <div class="tool-result-stats">
-          <div class="stat-item">
-            <span class="stat-label">Toplam</span>
-            <span class="stat-value">${total}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Boşluksuz</span>
-            <span class="stat-value">${noSpace}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Harf</span>
-            <span class="stat-value">${letters}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Rakam</span>
-            <span class="stat-value">${digits}</span>
-          </div>
-        </div>
-      </div>`;
-  });
+  textToolShell(workspace, { label: '📝 Metninizi Girin', placeholder: 'Karakter saymak istediğiniz metni yazın...' });
+  const run = () => {
+    const chars = [...$('textInput').value];
+    const total = chars.length;
+    const spaces = chars.filter(c => /\s/.test(c)).length;
+    const letters = chars.filter(c => /\p{L}/u.test(c)).length;
+    const digits = chars.filter(c => /\p{N}/u.test(c)).length;
+    const upper = chars.filter(c => /\p{Lu}/u.test(c)).length;
+    $('textResult').innerHTML = statsHtml([['Toplam', total], ['Boşluksuz', total - spaces], ['Harf', letters], ['Rakam', digits], ['Boşluk', spaces], ['Noktalama/Özel', total - spaces - letters - digits], ['Büyük Harf', upper], ['Küçük Harf', letters - upper]]);
+  };
+  $('textInput').addEventListener('input', run);
+  run();
 }
 
 function renderTextClean(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">📝 Temizlenecek Metin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="Temizlemek istediğiniz metni yapıştırın..." rows="6"></textarea>
-    </div>
-    <div style="display:flex;flex-direction:column;gap:0.5rem;margin-bottom:1rem;">
-      <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.78rem;color:var(--text-secondary);">
-        <input type="checkbox" id="cleanExtraSpaces" checked style="accent-color:var(--accent-indigo);"> Fazla boşlukları temizle
-      </label>
-      <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.78rem;color:var(--text-secondary);">
-        <input type="checkbox" id="cleanEmptyLines" checked style="accent-color:var(--accent-indigo);"> Boş satırları temizle
-      </label>
-      <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.78rem;color:var(--text-secondary);">
-        <input type="checkbox" id="cleanTrim" checked style="accent-color:var(--accent-indigo);"> Baştaki/sondaki boşlukları temizle
-      </label>
-      <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.78rem;color:var(--text-secondary);">
-        <input type="checkbox" id="cleanLineBreaks" style="accent-color:var(--accent-indigo);"> Satır sonlarını kaldır
-      </label>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="cleanBtn">🧹 Temizle</button>
-    </div>
-    <div id="textResult"></div>`;
-
+  const cb = (id, label, checked) => `<label style="display:flex;align-items:center;gap:0.5rem;font-size:0.78rem;color:var(--text-secondary);"><input type="checkbox" id="${id}" ${checked ? 'checked' : ''} style="accent-color:var(--accent-indigo);"> ${label}</label>`;
+  textToolShell(workspace, {
+    label: '📝 Temizlenecek Metin', placeholder: 'Temizlemek istediğiniz metni yapıştırın...',
+    options: `<div style="display:flex;flex-direction:column;gap:0.5rem;margin-bottom:1rem;">
+      ${cb('cleanExtraSpaces', 'Fazla boşlukları ve sekmeleri tek boşluğa indir', true)}
+      ${cb('cleanEmptyLines', 'Art arda boş satırları teke indir', true)}
+      ${cb('cleanTrim', 'Satır başı/sonundaki boşlukları temizle', true)}
+      ${cb('cleanLineBreaks', 'Tüm satır sonlarını kaldır (tek paragraf yap)', false)}
+      ${cb('cleanInvisible', 'Görünmez karakterleri temizle (PDF/Word\'den kopyalamada çıkanlar)', true)}
+    </div>`,
+    buttons: '<button class="tool-btn tool-btn-primary" id="cleanBtn">🧹 Temizle</button>',
+  });
   $('cleanBtn').addEventListener('click', () => {
     let text = $('textInput').value;
-    if (!text) { showToast('⚠️ Metin girin', true); return; }
-
-    if ($('cleanExtraSpaces').checked) text = text.replace(/ {2,}/g, ' ');
-    if ($('cleanEmptyLines').checked) text = text.replace(/\n{3,}/g, '\n\n');
+    if (!text.trim()) return showToast('⚠️ Metin girin', true);
+    text = text.replace(/\r\n?/g, '\n');
+    if ($('cleanInvisible').checked) text = text.replace(/[​-‍﻿­]/g, '').replace(/ /g, ' ');
+    if ($('cleanExtraSpaces').checked) text = text.replace(/[ \t]{2,}/g, ' ').replace(/\t/g, ' ');
     if ($('cleanTrim').checked) text = text.split('\n').map(l => l.trim()).join('\n').trim();
-    if ($('cleanLineBreaks').checked) text = text.replace(/\n/g, ' ');
-
+    if ($('cleanEmptyLines').checked) text = text.replace(/\n{3,}/g, '\n\n');
+    if ($('cleanLineBreaks').checked) text = text.replace(/\s*\n+\s*/g, ' ').trim();
     $('textInput').value = text;
     showTextResult('textResult', text);
     showToast('✅ Metin temizlendi');
@@ -3696,198 +2363,721 @@ function renderTextClean(workspace) {
 }
 
 function renderTextHtmlClean(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">🌐 HTML İçerikli Metin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="<p>HTML içerikli metni buraya yapıştırın...</p>" rows="6"></textarea>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="cleanHtmlBtn">🌐 HTML Temizle</button>
-    </div>
-    <div id="textResult"></div>`;
-
+  textToolShell(workspace, { label: '🌐 HTML İçerikli Metin', placeholder: '<p>HTML içerikli metni buraya yapıştırın...</p>', buttons: '<button class="tool-btn tool-btn-primary" id="cleanHtmlBtn">🌐 HTML Temizle</button>' });
   $('cleanHtmlBtn').addEventListener('click', () => {
     const text = $('textInput').value;
-    if (!text.trim()) { showToast('⚠️ HTML girin', true); return; }
-
-    // Remove HTML tags
-    const temp = document.createElement('div');
-    temp.innerHTML = text;
-    const cleanText = temp.textContent || temp.innerText || '';
-
-    showTextResult('textResult', cleanText);
+    if (!text.trim()) return showToast('⚠️ HTML girin', true);
+    // DOMParser betik çalıştırmaz → yapıştırılan zararlı kod tetiklenmez
+    const doc = new DOMParser().parseFromString(text, 'text/html');
+    doc.querySelectorAll('script,style,noscript,template,head').forEach(n => n.remove());
+    doc.querySelectorAll('br').forEach(n => n.replaceWith('\n'));
+    doc.querySelectorAll('li').forEach(n => n.prepend('• '));
+    doc.querySelectorAll('p,div,li,tr,h1,h2,h3,h4,h5,h6,blockquote,pre,section,article,header,footer,table,ul,ol').forEach(n => { n.append('\n'); });
+    doc.querySelectorAll('td,th').forEach(n => n.append('\t'));
+    const clean = (doc.body.textContent || '').replace(/ /g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    showTextResult('textResult', clean);
     showToast('✅ HTML etiketleri temizlendi');
   });
 }
 
 function renderTextJsonFormat(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">{ } JSON Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder='{"key": "value", "array": [1, 2, 3]}' rows="8" style="font-family:Consolas,Monaco,monospace;font-size:0.78rem;"></textarea>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="formatJsonBtn">{ } Formatla</button>
-      <button class="tool-btn tool-btn-secondary" id="minifyJsonBtn">Küçült</button>
-    </div>
-    <div id="textResult"></div>`;
-
-  $('formatJsonBtn').addEventListener('click', () => {
-    const text = $('textInput').value.trim();
-    if (!text) { showToast('⚠️ JSON girin', true); return; }
-
-    try {
-      const parsed = JSON.parse(text);
-      const formatted = JSON.stringify(parsed, null, 2);
-      $('textInput').value = formatted;
-      showTextResult('textResult', formatted);
-      showToast('✅ JSON formatlandı');
-    } catch (e) {
-      showToast('❌ Geçersiz JSON: ' + e.message, true);
-    }
+  textToolShell(workspace, {
+    label: '{ } JSON Girin', placeholder: '{"key": "value", "array": [1, 2, 3]}', rows: 8, mono: true,
+    buttons: '<button class="tool-btn tool-btn-primary" id="formatJsonBtn">{ } Formatla</button><button class="tool-btn tool-btn-secondary" id="minifyJsonBtn">Küçült</button>',
   });
-
-  $('minifyJsonBtn').addEventListener('click', () => {
+  const run = minify => {
     const text = $('textInput').value.trim();
-    if (!text) { showToast('⚠️ JSON girin', true); return; }
-
+    if (!text) return showToast('⚠️ JSON girin', true);
     try {
-      const parsed = JSON.parse(text);
-      const minified = JSON.stringify(parsed);
-      $('textInput').value = minified;
-      showTextResult('textResult', minified);
-      showToast('✅ JSON küçültüldü');
+      const out = JSON.stringify(JSON.parse(text), null, minify ? 0 : 2);
+      $('textInput').value = out;
+      showTextResult('textResult', out);
+      showToast(minify ? '✅ JSON küçültüldü' : '✅ JSON formatlandı');
     } catch (e) {
-      showToast('❌ Geçersiz JSON: ' + e.message, true);
+      const m = /position (\d+)/.exec(e.message);
+      let where = '';
+      if (m) { const pos = +m[1], before = text.slice(0, pos); where = ` (satır ${before.split('\n').length}, sütun ${pos - before.lastIndexOf('\n')})`; }
+      showToast('❌ Geçersiz JSON' + where + ': ' + e.message.replace(/^JSON\.parse: /, ''), true);
     }
-  });
+  };
+  $('formatJsonBtn').addEventListener('click', () => run(false));
+  $('minifyJsonBtn').addEventListener('click', () => run(true));
 }
 
 function renderTextXmlFormat(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">< > XML Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder='<root><item>value</item></root>' rows="8" style="font-family:Consolas,Monaco,monospace;font-size:0.78rem;"></textarea>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="formatXmlBtn">< > Formatla</button>
-    </div>
-    <div id="textResult"></div>`;
-
-  $('formatXmlBtn').addEventListener('click', () => {
-    const text = $('textInput').value.trim();
-    if (!text) { showToast('⚠️ XML girin', true); return; }
-
-    try {
-      const formatted = formatXML(text);
-      $('textInput').value = formatted;
-      showTextResult('textResult', formatted);
-      showToast('✅ XML formatlandı');
-    } catch (e) {
-      showToast('❌ XML formatlama hatası: ' + e.message, true);
-    }
+  textToolShell(workspace, {
+    label: '&lt; &gt; XML Girin', placeholder: '<root><item>value</item></root>', rows: 8, mono: true,
+    buttons: '<button class="tool-btn tool-btn-primary" id="formatXmlBtn">&lt; &gt; Formatla</button><button class="tool-btn tool-btn-secondary" id="minifyXmlBtn">Küçült</button>',
   });
+  const run = minify => {
+    const text = $('textInput').value.trim();
+    if (!text) return showToast('⚠️ XML girin', true);
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    const err = doc.querySelector('parsererror');
+    if (err) {
+      const msg = (err.textContent || '').split('\n').find(l => /line|satır|error/i.test(l)) || 'yapı hatalı';
+      return showToast('❌ Geçersiz XML: ' + msg.trim().slice(0, 140), true);
+    }
+    const out = minify ? text.replace(/>\s+</g, '><').trim() : formatXML(doc, text);
+    $('textInput').value = out;
+    showTextResult('textResult', out);
+    showToast(minify ? '✅ XML küçültüldü' : '✅ XML formatlandı');
+  };
+  $('formatXmlBtn').addEventListener('click', () => run(false));
+  $('minifyXmlBtn').addEventListener('click', () => run(true));
 }
 
-function formatXML(xml) {
-  let formatted = '';
-  let indent = 0;
-  const parts = xml.replace(/>\s*</g, '><').split(/(<[^>]+>)/g);
-
-  for (const part of parts) {
-    if (!part.trim()) continue;
-
-    if (part.match(/^<\/\w/)) {
-      indent--;
+function formatXML(doc, original) {
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const attr = s => esc(s).replace(/"/g, '&quot;');
+  const lines = [];
+  const decl = /^\s*(<\?xml[^?]*\?>)/.exec(original);
+  if (decl) lines.push(decl[1]);
+  const walk = (node, depth) => {
+    const pad = '  '.repeat(depth);
+    for (const n of node.childNodes) {
+      if (n.nodeType === 1) {
+        const attrs = Array.from(n.attributes).map(a => ` ${a.name}="${attr(a.value)}"`).join('');
+        const kids = Array.from(n.childNodes).filter(k => !(k.nodeType === 3 && !k.textContent.trim()));
+        if (!kids.length) lines.push(`${pad}<${n.nodeName}${attrs}/>`);
+        else if (kids.length === 1 && kids[0].nodeType === 3) lines.push(`${pad}<${n.nodeName}${attrs}>${esc(kids[0].textContent.trim())}</${n.nodeName}>`);
+        else { lines.push(`${pad}<${n.nodeName}${attrs}>`); walk(n, depth + 1); lines.push(`${pad}</${n.nodeName}>`); }
+      } else if (n.nodeType === 3 && n.textContent.trim()) lines.push(pad + esc(n.textContent.trim()));
+      else if (n.nodeType === 4) lines.push(`${pad}<![CDATA[${n.textContent}]]>`);
+      else if (n.nodeType === 8) lines.push(`${pad}<!--${n.textContent}-->`);
+      else if (n.nodeType === 7) lines.push(`${pad}<?${n.target} ${n.data}?>`);
     }
-
-    formatted += '  '.repeat(Math.max(0, indent)) + part.trim() + '\n';
-
-    if (part.match(/^<\w[^>]*[^\/]>$/) && !part.match(/^<(br|hr|img|input|meta|link)/i)) {
-      indent++;
-    }
-  }
-
-  return formatted.trim();
+  };
+  walk(doc, 0);
+  return lines.join('\n');
 }
 
 function renderTextMdConvert(workspace) {
-  workspace.innerHTML = `
-    <div class="tool-input-group">
-      <label class="tool-label">📋 Markdown Girin</label>
-      <textarea class="tool-textarea" id="textInput" placeholder="# Başlık\n\nBu bir **kalın** ve *italik* metin.\n\n- Liste öğesi 1\n- Liste öğesi 2" rows="8"></textarea>
-    </div>
-    <div class="tool-btn-row">
-      <button class="tool-btn tool-btn-primary" id="convertMdBtn">📋 HTML'e Dönüştür</button>
-    </div>
-    <div id="textResult"></div>
-    <div id="mdPreview" style="display:none;margin-top:1rem;"></div>`;
-
-  $('convertMdBtn').addEventListener('click', () => {
+  textToolShell(workspace, {
+    label: '📋 Markdown Girin', placeholder: '# Başlık\n\nBu bir **kalın** ve *italik* metin.\n\n- Liste öğesi 1\n- Liste öğesi 2', rows: 8,
+    buttons: '<button class="tool-btn tool-btn-primary" id="convertMdBtn">📋 HTML\'e Dönüştür</button>',
+  });
+  workspace.insertAdjacentHTML('beforeend', '<div id="mdPreview" style="display:none;margin-top:1rem;"></div>');
+  $('convertMdBtn').addEventListener('click', async () => {
     const text = $('textInput').value;
-    if (!text.trim()) { showToast('⚠️ Markdown girin', true); return; }
-
-    const html = markdownToHtml(text);
-
+    if (!text.trim()) return showToast('⚠️ Markdown girin', true);
+    try { await loadLib('marked'); } catch (e) { return showToast('❌ ' + e.message, true); }
+    const html = marked.parse(text, { gfm: true, breaks: true });
     showTextResult('textResult', html);
-
-    // Show preview
     $('mdPreview').style.display = 'block';
-    $('mdPreview').innerHTML = `
-      <div class="tool-result">
-        <div class="tool-result-header">
-          <span class="tool-result-title">👁️ Önizleme</span>
-        </div>
-        <div style="padding:1rem;background:#fff;border-radius:var(--radius-md);color:#111;">${html}</div>
-      </div>`;
-
+    $('mdPreview').innerHTML = `<div class="tool-result"><div class="tool-result-header"><span class="tool-result-title">👁️ Önizleme</span></div></div>`;
+    // Önizleme yalıtılmış çerçevede: Markdown içindeki betikler çalışmaz
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-same-origin'); // allow-scripts YOK → betikler çalışmaz
+    frame.style.cssText = 'width:100%;min-height:200px;border:0;border-radius:var(--radius-md);background:#fff;';
+    frame.srcdoc = `<!doctype html><meta charset="utf-8"><style>body{font-family:system-ui,Arial,sans-serif;color:#111;line-height:1.55;padding:12px;margin:0}pre{background:#f3f4f6;padding:10px;border-radius:6px;overflow:auto}code{background:#f3f4f6;padding:1px 4px;border-radius:4px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}blockquote{border-left:4px solid #ddd;margin:0;padding-left:12px;color:#555}img{max-width:100%}</style>${html}`;
+    frame.onload = () => { try { frame.style.height = Math.min(800, frame.contentDocument.body.scrollHeight + 30) + 'px'; } catch (e) { frame.style.height = '400px'; } };
+    $('mdPreview').querySelector('.tool-result').appendChild(frame);
     showToast('✅ Markdown HTML\'e dönüştürüldü');
   });
 }
 
-function markdownToHtml(md) {
-  let html = md;
 
-  // Headers
-  html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
-  html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
-  html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+// ═══════════════════════════════════════════════════════════
+// VİDEO ARAÇLARI (Mediabunny + WebCodecs: donanım hızlandırmalı,
+// videoyu gerçek zamanlı oynatmaya gerek kalmadan işler)
+// ═══════════════════════════════════════════════════════════
 
-  // Bold and italic
-  html = html.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
-  html = html.replace(/__(.+?)__/g, '<strong>$1</strong>');
-  html = html.replace(/_(.+?)_/g, '<em>$1</em>');
+async function mbReady() {
+  if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') {
+    throw new Error('Tarayıcınız video işlemeyi desteklemiyor. Chrome, Edge veya güncel Safari (16.4+) kullanın.');
+  }
+  await loadLib('mediabunny');
+  return window.Mediabunny;
+}
+let _aacRegistered = false, _mp3Registered = false;
+async function ensureAacEncoder() {
+  const M = await mbReady();
+  if (_aacRegistered || await M.canEncodeAudio('aac')) return;
+  await loadLib('aac'); MediabunnyAacEncoder.registerAacEncoder(); _aacRegistered = true;
+}
+async function ensureMp3Encoder() {
+  const M = await mbReady();
+  if (_mp3Registered || await M.canEncodeAudio('mp3')) return;
+  await loadLib('mp3'); MediabunnyMp3Encoder.registerMp3Encoder(); _mp3Registered = true;
+}
+function mbInput(file) { const M = window.Mediabunny; return new M.Input({ source: new M.BlobSource(file), formats: M.ALL_FORMATS }); }
 
-  // Code
-  html = html.replace(/`(.+?)`/g, '<code>$1</code>');
+const VIDEO_CONTAINERS = {
+  mp4: { make: M => new M.Mp4OutputFormat({ fastStart: 'in-memory' }), mime: 'video/mp4' },
+  webm: { make: M => new M.WebMOutputFormat(), mime: 'video/webm' },
+  mov: { make: M => new M.MovOutputFormat({ fastStart: 'in-memory' }), mime: 'video/quicktime' },
+  mkv: { make: M => new M.MkvOutputFormat(), mime: 'video/x-matroska' },
+};
 
-  // Links
-  html = html.replace(/\[(.+?)\]\((.+?)\)/g, '<a href="$2">$1</a>');
+async function probeVideo(file) {
+  const M = await mbReady();
+  const input = mbInput(file);
+  let v, a, duration;
+  try {
+    v = await input.getPrimaryVideoTrack();
+    a = await input.getPrimaryAudioTrack();
+    duration = await input.computeDuration();
+  } catch (e) {
+    throw new Error(`${file.name} okunamadı. Desteklenen formatlar: MP4, MOV, WEBM, MKV.`);
+  }
+  const info = { input, v, a, duration };
+  if (v) { info.width = await v.getDisplayWidth(); info.height = await v.getDisplayHeight(); info.vcodec = v.codec; }
+  if (a) { info.sampleRate = await a.getSampleRate(); info.channels = await a.getNumberOfChannels(); info.acodec = a.codec; }
+  return info;
+}
 
-  // Unordered lists
-  html = html.replace(/^\- (.+)$/gm, '<li>$1</li>');
-  html = html.replace(/^\* (.+)$/gm, '<li>$1</li>');
-  html = html.replace(/(<li>.*<\/li>\n?)+/g, '<ul>$&</ul>');
+async function runConversion(opts, label) {
+  const M = window.Mediabunny;
+  const conv = await M.Conversion.init({ ...opts, showWarnings: false });
+  if (!conv.isValid) {
+    const why = conv.discardedTracks.map(t => t.reason).join(', ');
+    throw new Error('Bu dosya bu şekilde dönüştürülemiyor' + (why ? ` (${why})` : '') + '. Başka bir format deneyin.');
+  }
+  const lostAudio = conv.discardedTracks.some(t => t.track.type === 'audio' && t.reason !== 'discarded_by_user');
+  const t0 = performance.now();
+  conv.onProgress = p => {
+    const el = (performance.now() - t0) / 1000;
+    const eta = p > 0.03 ? Math.max(0, Math.round(el / p - el)) : null;
+    updateProgress(5 + p * 90, label, `%${Math.round(p * 100)}${eta !== null ? ` · kalan ~${eta} sn` : ''}`);
+  };
+  await conv.execute();
+  if (lostAudio) showToast('⚠️ Ses kanalı bu formatta desteklenmediği için çıkarıldı', true);
+}
 
-  // Blockquote
-  html = html.replace(/^> (.+)$/gm, '<blockquote>$1</blockquote>');
+function outputBlob(output, mime) { return new Blob([output.target.buffer], { type: mime }); }
 
-  // Horizontal rule
-  html = html.replace(/^---$/gm, '<hr>');
+function videoToolShell(workspace, { inputs = '', info = '', button, btnId, accept = 'video/*', multiple = false, title = 'Video Seçin', subtitle, onFiles }) {
+  workspace.innerHTML = `<div id="fileUploadContainer"></div>
+    <div id="videoMeta" style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.5rem;"></div>
+    ${inputs}
+    ${info ? `<div class="info-card"><span class="info-icon">💡</span><p>${info}</p></div>` : ''}
+    <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="${btnId}" disabled>${button}</button></div>`;
+  return createFileUploadUI($('fileUploadContainer'), {
+    accept, multiple, icon: '🎥', title, subtitle, formats: ['MP4', 'MOV', 'WEBM', 'MKV'],
+    onFiles: async files => {
+      $(btnId).disabled = multiple ? files.length < 2 : !files.length;
+      $('videoMeta').textContent = '';
+      if (files.length && !multiple) {
+        try {
+          const i = await probeVideo(files[0]);
+          $('videoMeta').textContent = `ℹ️ ${i.width ? i.width + '×' + i.height + ' · ' : ''}${fmtDuration(i.duration)} · ${formatFileSize(files[0].size)}${i.vcodec ? ' · ' + i.vcodec.toUpperCase() : ''}${i.acodec ? ' + ' + i.acodec.toUpperCase() : ' · sessiz'}`;
+          if (onFiles) onFiles(files, i);
+        } catch (e) { $('videoMeta').textContent = '⚠️ ' + e.message; }
+      } else if (onFiles) onFiles(files);
+    }
+  });
+}
 
-  // Paragraphs (double newline)
-  html = html.replace(/\n\n/g, '</p><p>');
-  html = '<p>' + html + '</p>';
-  html = html.replace(/<p><(h[1-6]|ul|ol|blockquote|hr)/g, '<$1');
-  html = html.replace(/<\/(h[1-6]|ul|ol|blockquote)><\/p>/g, '</$1>');
-  html = html.replace(/<p><\/p>/g, '');
+function fmtDuration(s) {
+  if (!isFinite(s)) return '?';
+  const m = Math.floor(s / 60), sec = Math.round(s % 60);
+  return m ? `${m} dk ${sec} sn` : `${(Math.round(s * 10) / 10)} sn`;
+}
 
-  // Line breaks
-  html = html.replace(/\n/g, '<br>');
+// ─── Format Dönüştürme ──────────────────────────────────
+function renderVideoConvert(workspace) {
+  const uploader = videoToolShell(workspace, {
+    btnId: 'convertVideoBtn', button: '🔄 Dönüştür', subtitle: 'Dönüştürmek istediğiniz videoyu seçin',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔄 Hedef Format</label>
+        <select class="tool-select" id="videoFormat">
+          <option value="mp4">MP4 (her cihazda açılır)</option>
+          <option value="webm">WEBM (web için)</option>
+          <option value="mov">MOV (Apple)</option>
+          <option value="mkv">MKV</option>
+        </select>
+      </div>`,
+    info: 'Dönüştürme tarayıcınızda donanım hızlandırmalı yapılır, dosya hiçbir yere yüklenmez. Codec uyumluysa video yeniden kodlanmadan saniyeler içinde dönüştürülür.',
+  });
+  $('convertVideoBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const fmt = $('videoFormat').value;
+    runTask('Video dönüştürülüyor...', async () => {
+      const M = await mbReady();
+      if (fmt !== 'webm') await ensureAacEncoder();
+      const input = mbInput(file);
+      const output = new M.Output({ format: VIDEO_CONTAINERS[fmt].make(M), target: new M.BufferTarget() });
+      // MP4/MOV her cihazda açılsın diye H.264 + AAC; WEBM için VP9/VP8 + Opus. Codec zaten uygunsa yeniden kodlanmaz (hızlı).
+      const codecs = { mp4: ['avc', 'aac'], mov: ['avc', 'aac'], webm: [null, 'opus'], mkv: [null, null] }[fmt];
+      const video = codecs[0] ? { codec: codecs[0] } : (fmt === 'webm' ? async t => ({ codec: ['vp9', 'vp8', 'av1'].includes(t.codec) ? t.codec : (await M.canEncodeVideo('vp9') ? 'vp9' : 'vp8') }) : undefined);
+      await runConversion({ input, output, video, audio: codecs[1] ? { codec: codecs[1] } : undefined }, 'Video dönüştürülüyor...');
+      const blob = outputBlob(output, VIDEO_CONTAINERS[fmt].mime);
+      showSuccessOverlay(blob, `${baseName(file.name)}.${fmt}`, `${extOf(file.name).toUpperCase()} → ${fmt.toUpperCase()} (${formatFileSize(blob.size)})`);
+    });
+  });
+}
 
-  return html;
+// ─── Sıkıştırma ─────────────────────────────────────────
+function renderVideoCompress(workspace) {
+  let meta = null;
+  const uploader = videoToolShell(workspace, {
+    btnId: 'compressVideoBtn', button: '📦 Sıkıştır', subtitle: 'Sıkıştırmak istediğiniz videoyu seçin',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">📦 Sıkıştırma Seviyesi</label>
+        <select class="tool-select" id="compressLevel">
+          <option value="high">Hafif — kalite yüksek (en fazla 1080p)</option>
+          <option value="medium" selected>Orta — önerilen (en fazla 720p)</option>
+          <option value="low">Güçlü — en küçük dosya (en fazla 480p)</option>
+        </select>
+      </div>`,
+    info: 'Sonuç her cihazda açılan MP4 olarak kaydedilir. İşlem donanım hızlandırmalıdır; çoğu video, süresinden çok daha kısa sürede sıkıştırılır.',
+    onFiles: (f, i) => { meta = i || null; },
+  });
+  $('compressVideoBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const level = $('compressLevel').value;
+    runTask('Video sıkıştırılıyor...', async () => {
+      const M = await mbReady();
+      await ensureAacEncoder();
+      const info = meta || await probeVideo(file);
+      if (!info.v) throw new Error('Bu dosyada görüntü yok. Ses dosyaları için "Videodan Ses Ayırma" aracını kullanın.');
+      const preset = { high: { h: 1080, f: 0.7, ab: 128000 }, medium: { h: 720, f: 0.45, ab: 96000 }, low: { h: 480, f: 0.25, ab: 64000 } }[level];
+      const srcKbps = file.size * 8 / Math.max(1, info.duration);
+      const short = Math.min(info.width, info.height);
+      const scale = Math.min(1, preset.h / short);
+      const outW = Math.round(info.width * scale / 2) * 2, outH = Math.round(info.height * scale / 2) * 2;
+      const pixelBudget = outW * outH * 30 * 0.1; // makul üst sınır
+      const vb = Math.max(250000, Math.min(srcKbps * preset.f, pixelBudget));
+      const output = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new M.BufferTarget() });
+      await runConversion({
+        input: info.input, output,
+        video: { width: outW, height: outH, fit: 'contain', codec: 'avc', bitrate: Math.round(vb), forceTranscode: true },
+        audio: { codec: 'aac', bitrate: preset.ab, forceTranscode: !!info.a && info.acodec !== 'aac' },
+      }, 'Video sıkıştırılıyor...');
+      let blob = outputBlob(output, 'video/mp4');
+      if (blob.size >= file.size) throw new Error('Video zaten iyi sıkıştırılmış; daha küçük hali oluşturulamadı. "Güçlü" seviyesini deneyin.');
+      const pct = ((file.size - blob.size) / file.size * 100).toFixed(0);
+      showSuccessOverlay(blob, `${baseName(file.name)}_sikistirilmis.mp4`, `${formatFileSize(file.size)} → ${formatFileSize(blob.size)} (%${pct} küçüldü, ${outW}×${outH})`);
+    });
+  });
+}
+
+// ─── Videodan Ses Ayırma ────────────────────────────────
+function renderVideoExtractAudio(workspace) {
+  let meta = null;
+  const uploader = videoToolShell(workspace, {
+    btnId: 'extractBtn', button: '🎧 Ses Ayır', subtitle: 'Ses çıkarmak istediğiniz videoyu seçin',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🎵 Ses Formatı</label>
+        <select class="tool-select" id="audioOutFormat">
+          <option value="mp3" selected>MP3 (her yerde çalar)</option>
+          <option value="original">Orijinal ses (en hızlı, kayıpsız: M4A/OGG)</option>
+          <option value="wav">WAV (sıkıştırmasız)</option>
+        </select>
+      </div>`,
+    info: 'Videodaki ses saniyeler içinde ayrılır; video oynatılmaz, işlem tamamen cihazınızda yapılır.',
+    onFiles: (f, i) => { meta = i || null; },
+  });
+  $('extractBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const fmt = $('audioOutFormat').value;
+    runTask('Ses ayrılıyor...', async () => {
+      const M = await mbReady();
+      const info = meta || await probeVideo(file);
+      if (!info.a) throw new Error('Bu videoda ses kanalı yok.');
+      let format, ext, mime, audio = {};
+      if (fmt === 'mp3') { await ensureMp3Encoder(); format = new M.Mp3OutputFormat(); ext = 'mp3'; mime = 'audio/mpeg'; audio = { codec: 'mp3', bitrate: 192000 }; }
+      else if (fmt === 'wav') { format = new M.WavOutputFormat(); ext = 'wav'; mime = 'audio/wav'; audio = { codec: 'pcm-s16' }; }
+      else {
+        const c = info.acodec;
+        if (c === 'aac') { format = new M.Mp4OutputFormat({ fastStart: 'in-memory' }); ext = 'm4a'; mime = 'audio/mp4'; }
+        else if (c === 'opus' || c === 'vorbis') { format = new M.OggOutputFormat(); ext = 'ogg'; mime = 'audio/ogg'; }
+        else if (c === 'mp3') { format = new M.Mp3OutputFormat(); ext = 'mp3'; mime = 'audio/mpeg'; }
+        else { await ensureMp3Encoder(); format = new M.Mp3OutputFormat(); ext = 'mp3'; mime = 'audio/mpeg'; audio = { codec: 'mp3', bitrate: 192000 }; }
+      }
+      const output = new M.Output({ format, target: new M.BufferTarget() });
+      await runConversion({ input: info.input, output, video: { discard: true }, audio }, 'Ses ayrılıyor...');
+      const blob = outputBlob(output, mime);
+      showSuccessOverlay(blob, `${baseName(file.name)}.${ext}`, `Ses ayrıldı: ${ext.toUpperCase()}, ${fmtDuration(info.duration)} (${formatFileSize(blob.size)})`);
+    });
+  });
+}
+
+// ─── Videodan Ekran Görüntüsü ───────────────────────────
+function renderVideoScreenshot(workspace) {
+  workspace.innerHTML = `<div id="fileUploadContainer"></div>
+    <div id="screenshotControls" style="display:none;margin-top:1rem;">
+      <div class="tool-input-group">
+        <label class="tool-label">⏱️ Zaman</label>
+        <div class="tool-range-container">
+          <input type="range" class="tool-range" id="screenshotTime" min="0" max="100" value="0" step="0.04">
+          <span class="tool-range-value" id="screenshotTimeVal">0.0s</span>
+        </div>
+        <div style="display:flex;gap:0.4rem;margin-top:0.4rem;">
+          <button class="tool-btn" id="ssPrev" style="flex:1;">⏪ -1 sn</button>
+          <button class="tool-btn" id="ssPrevF" style="flex:1;">◀ Kare</button>
+          <button class="tool-btn" id="ssNextF" style="flex:1;">Kare ▶</button>
+          <button class="tool-btn" id="ssNext" style="flex:1;">+1 sn ⏩</button>
+        </div>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">🖼️ Format</label>
+        <select class="tool-select" id="ssFormat"><option value="jpg">JPG</option><option value="png">PNG (kayıpsız)</option></select>
+      </div>
+      <div class="canvas-preview" id="screenshotPreview"></div>
+      <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="captureBtn">📸 Yakala ve İndir</button></div>
+    </div>`;
+  let videoEl = null, canvasEl = null, fileName = 'video', fps = 30;
+  const seek = t => {
+    if (!videoEl) return;
+    t = Math.max(0, Math.min(videoEl.duration || 0, t));
+    $('screenshotTime').value = t; $('screenshotTimeVal').textContent = t.toFixed(2) + 's';
+    videoEl.currentTime = t;
+  };
+  createFileUploadUI($('fileUploadContainer'), {
+    accept: 'video/*', multiple: false, icon: '📸', title: 'Video Seçin',
+    subtitle: 'Ekran görüntüsü almak istediğiniz videoyu seçin', formats: ['MP4', 'WEBM', 'MOV'],
+    onFiles: async files => {
+      $('screenshotControls').style.display = 'none';
+      if (!files.length) return;
+      fileName = baseName(files[0].name);
+      if (videoEl) URL.revokeObjectURL(videoEl.src);
+      videoEl = document.createElement('video');
+      videoEl.muted = true; videoEl.playsInline = true; videoEl.preload = 'auto';
+      videoEl.src = URL.createObjectURL(files[0]);
+      try { await new Promise((res, rej) => { videoEl.onloadeddata = res; videoEl.onerror = () => rej(new Error('Video açılamadı; tarayıcınız bu formatı oynatamıyor olabilir.')); }); }
+      catch (e) { return showToast('❌ ' + e.message, true); }
+      canvasEl = makeCanvas(videoEl.videoWidth, videoEl.videoHeight);
+      canvasEl.style.maxWidth = '100%';
+      $('screenshotPreview').innerHTML = ''; $('screenshotPreview').appendChild(canvasEl);
+      videoEl.onseeked = () => canvasEl.getContext('2d').drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+      $('screenshotTime').max = videoEl.duration;
+      $('screenshotControls').style.display = 'block';
+      seek(0);
+    }
+  });
+  $('screenshotTime').addEventListener('input', () => seek(parseFloat($('screenshotTime').value)));
+  $('ssPrev').addEventListener('click', () => seek(videoEl.currentTime - 1));
+  $('ssNext').addEventListener('click', () => seek(videoEl.currentTime + 1));
+  $('ssPrevF').addEventListener('click', () => seek(videoEl.currentTime - 1 / fps));
+  $('ssNextF').addEventListener('click', () => seek(videoEl.currentTime + 1 / fps));
+  // Dinleyici sadece bu araçtaki butona bağlı (önceden belgeye bağlanıyor ve araç her açıldığında çoğalıyordu)
+  $('captureBtn').addEventListener('click', async () => {
+    if (!canvasEl) return;
+    const png = $('ssFormat').value === 'png';
+    const blob = await canvasToBlob(canvasEl, png ? 'image/png' : 'image/jpeg', 0.95);
+    downloadBlob(blob, `${fileName}_${videoEl.currentTime.toFixed(2).replace('.', '_')}s.${png ? 'png' : 'jpg'}`);
+    showToast('📸 Ekran görüntüsü indirildi');
+  });
+}
+
+// ─── Video Birleştirme ──────────────────────────────────
+function renderVideoMerge(workspace) {
+  const uploader = videoToolShell(workspace, {
+    btnId: 'mergeVideoBtn', button: '📎 Videoları Birleştir', multiple: true, title: 'Videoları Seçin',
+    subtitle: 'Birleştirmek istediğiniz videoları sırasıyla seçin',
+    info: 'Videolar seçim sırasıyla tek MP4\'te birleştirilir. Farklı boyuttaki videolar ilk videonun boyutuna sığdırılır (siyah kenar eklenir). Sesi olmayan videolar için sessizlik eklenir.',
+  });
+  $('mergeVideoBtn').addEventListener('click', () => {
+    const files = uploader.getFiles();
+    if (files.length < 2) return;
+    runTask('Videolar birleştiriliyor...', () => mergeVideos(files));
+  });
+}
+
+async function mergeVideos(files) {
+  const M = await mbReady();
+  await ensureAacEncoder();
+  const infos = [];
+  for (const f of files) {
+    const i = await probeVideo(f);
+    if (!i.v) throw new Error(`${f.name} içinde görüntü yok.`);
+    infos.push(i);
+  }
+  const total = infos.reduce((s, i) => s + i.duration, 0);
+  let W = infos[0].width, H = infos[0].height;
+  const s = Math.min(1, 1920 / Math.max(W, H)); W = Math.round(W * s / 2) * 2; H = Math.round(H * s / 2) * 2;
+  const output = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new M.BufferTarget() });
+  const vcodec = await M.getFirstEncodableVideoCodec(output.format.getSupportedVideoCodecs(), { width: W, height: H });
+  if (!vcodec) throw new Error('Tarayıcınız video kodlamayı desteklemiyor.');
+  const canvas = new OffscreenCanvas(W, H);
+  const ctx = canvas.getContext('2d');
+  const videoSource = new M.CanvasSource(canvas, { codec: vcodec, bitrate: M.QUALITY_HIGH });
+  output.addVideoTrack(videoSource);
+  const SR = 48000, CH = 2;
+  const hasAudio = infos.some(i => i.a);
+  let audioSource = null;
+  if (hasAudio) {
+    const acodec = await M.getFirstEncodableAudioCodec(output.format.getSupportedAudioCodecs(), { numberOfChannels: CH, sampleRate: SR });
+    if (acodec) { audioSource = new M.AudioSampleSource({ codec: acodec, bitrate: 128000 }); output.addAudioTrack(audioSource); }
+  }
+  await output.start();
+  let offset = 0;
+  for (let k = 0; k < infos.length; k++) {
+    const info = infos[k];
+    const label = `Birleştiriliyor (${k + 1}/${infos.length})`;
+    // Görüntü: her kare ortak tuvale sığdırılıp kodlanır
+    const sink = new M.VideoSampleSink(info.v);
+    let first = null;
+    for await (const sample of sink.samples()) {
+      if (first === null) first = sample.timestamp;
+      const t = sample.timestamp - first;
+      if (t >= info.duration + 0.05) { sample.close(); break; }
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+      const sw = sample.displayWidth, sh = sample.displayHeight, r = Math.min(W / sw, H / sh);
+      sample.draw(ctx, (W - sw * r) / 2, (H - sh * r) / 2, sw * r, sh * r);
+      await videoSource.add(offset + t, sample.duration || 1 / 30);
+      sample.close();
+      updateProgress(5 + ((offset + t) / total) * 88, label, `${fmtDuration(offset + t)} / ${fmtDuration(total)}`);
+    }
+    // Ses: farklı örnekleme hızları ortak formata çevrilir, ses yoksa sessizlik eklenir
+    if (audioSource) {
+      if (info.a && info.sampleRate === SR && info.channels === CH) {
+        let aFirst = null;
+        for await (const a of new M.AudioSampleSink(info.a).samples()) {
+          if (aFirst === null) aFirst = a.timestamp;
+          const t = a.timestamp - aFirst;
+          if (t >= info.duration) { a.close(); break; }
+          a.setTimestamp(offset + t); await audioSource.add(a); a.close();
+        }
+      } else {
+        const len = Math.max(1, Math.ceil(info.duration * SR));
+        let buf;
+        if (info.a) {
+          const oc = new OfflineAudioContext(CH, len, SR);
+          let aFirst = null;
+          for await (const wb of new M.AudioBufferSink(info.a).buffers()) {
+            if (aFirst === null) aFirst = wb.timestamp;
+            const src = oc.createBufferSource(); src.buffer = wb.buffer; src.connect(oc.destination); src.start(Math.max(0, wb.timestamp - aFirst));
+          }
+          buf = await oc.startRendering();
+        } else buf = new AudioBuffer({ length: len, numberOfChannels: CH, sampleRate: SR });
+        for (const a of M.AudioSample.fromAudioBuffer(buf, offset)) { await audioSource.add(a); a.close(); }
+      }
+    }
+    offset += info.duration;
+  }
+  updateProgress(96, 'Video kaydediliyor...', '');
+  await output.finalize();
+  const blob = outputBlob(output, 'video/mp4');
+  showSuccessOverlay(blob, 'birlestirilmis_video.mp4', `${files.length} video birleştirildi: ${fmtDuration(total)}, ${W}×${H} (${formatFileSize(blob.size)})`);
+}
+
+// ─── Video Kırpma ───────────────────────────────────────
+function renderVideoTrim(workspace) {
+  let duration = 0;
+  const uploader = videoToolShell(workspace, {
+    btnId: 'trimBtn', button: '✂️ Videoyu Kırp', subtitle: 'Kırpmak istediğiniz videoyu seçin',
+    inputs: `<div id="trimControls" style="display:none;margin-top:1rem;">
+        <div class="tool-input-group"><label class="tool-label">⏱️ Başlangıç (saniye veya dk:sn)</label><input type="text" inputmode="decimal" class="tool-input" id="trimStart" value="0"></div>
+        <div class="tool-input-group"><label class="tool-label">⏱️ Bitiş (saniye veya dk:sn)</label><input type="text" inputmode="decimal" class="tool-input" id="trimEnd" value="0"></div>
+      </div>`,
+    info: 'Seçtiğiniz aralık orijinal formatta (MP4/WEBM/MOV/MKV) kaydedilir. İşlem videoyu oynatmadan, hızlıca yapılır.',
+    onFiles: (files, info) => {
+      $('trimControls').style.display = files.length && info ? 'block' : 'none';
+      if (info) { duration = info.duration; $('trimEnd').value = (Math.floor(duration * 10) / 10).toString(); $('trimStart').value = '0'; }
+      $('trimBtn').disabled = !(files.length && info);
+    },
+  });
+  const parseT = s => { s = String(s).trim().replace(',', '.'); if (s.includes(':')) return s.split(':').reduce((a, p) => a * 60 + parseFloat(p || 0), 0); return parseFloat(s); };
+  $('trimBtn').addEventListener('click', () => {
+    const file = uploader.getFiles()[0];
+    if (!file) return;
+    const start = parseT($('trimStart').value), end = Math.min(parseT($('trimEnd').value), duration);
+    if (!(start >= 0) || !(end > 0)) return showToast('⚠️ Geçerli zaman girin (örn: 12.5 veya 1:30)', true);
+    if (start >= end) return showToast('⚠️ Başlangıç, bitişten küçük olmalı', true);
+    runTask('Video kırpılıyor...', async () => {
+      const M = await mbReady();
+      let ext = extOf(file.name); if (!VIDEO_CONTAINERS[ext]) ext = 'mp4';
+      if (ext !== 'webm') await ensureAacEncoder();
+      const output = new M.Output({ format: VIDEO_CONTAINERS[ext].make(M), target: new M.BufferTarget() });
+      await runConversion({ input: mbInput(file), output, trim: { start, end } }, 'Video kırpılıyor...');
+      const blob = outputBlob(output, VIDEO_CONTAINERS[ext].mime);
+      showSuccessOverlay(blob, `${baseName(file.name)}_kirpilmis.${ext}`, `${fmtDuration(end - start)} uzunluğunda bölüm kesildi (${formatFileSize(blob.size)})`);
+    });
+  });
+}
+
+// ─── URL'den Video / Ses İndirme (sunucu: yt-dlp) ───────
+const BACKEND = 'https://yt-sunucu.onrender.com';
+
+function renderVideoDownload(workspace) { renderUrlDownloader(workspace, false); }
+function renderAudioDownload(workspace) { renderUrlDownloader(workspace, true); }
+
+function renderUrlDownloader(workspace, audioOnly) {
+  workspace.innerHTML = `
+    <div class="tool-input-group">
+      <label class="tool-label">🔗 Video Bağlantısı</label>
+      <input type="url" class="tool-input" id="mediaUrl" placeholder="https://..." autocomplete="off">
+    </div>
+    <div class="tool-input-group">
+      <label class="tool-label">${audioOnly ? '🎵 Ses Formatı' : '📐 Kalite'}</label>
+      <select class="tool-select" id="mediaQuality">
+        ${audioOnly
+          ? '<option value="mp3" selected>MP3</option><option value="m4a">M4A (orijinal, daha hızlı)</option>'
+          : '<option value="1080">1080p (Full HD)</option><option value="720" selected>720p (HD)</option><option value="480">480p</option><option value="360">360p (en küçük)</option>'}
+      </select>
+    </div>
+    <div class="info-card warning">
+      <span class="info-icon">⚠️</span>
+      <p>Twitter/X, Instagram, TikTok, Facebook, Vimeo, Reddit ve yüzlerce siteden indirir. <br><small style="color:#f87171;">YouTube, sunucu IP'lerini sık sık engellediği için çalışmayabilir. Sunucu uykudaysa ilk istek 30-50 sn sürebilir.</small></p>
+    </div>
+    <div class="tool-btn-row"><button class="tool-btn tool-btn-primary" id="downloadBtn2" disabled>${audioOnly ? '🎵 Ses İndir' : '⬇️ Video İndir'}</button></div>
+    <div id="mediaResult"></div>`;
+  $('mediaUrl').addEventListener('input', () => { $('downloadBtn2').disabled = !/^https?:\/\/\S+\.\S+/.test($('mediaUrl').value.trim()); });
+  $('downloadBtn2').addEventListener('click', async () => {
+    const url = $('mediaUrl').value.trim();
+    const q = $('mediaQuality').value;
+    const btn = $('downloadBtn2');
+    btn.disabled = true;
+    const started = Date.now();
+    const tick = setInterval(() => { btn.innerHTML = `⏳ Sunucu hazırlıyor... ${Math.round((Date.now() - started) / 1000)} sn`; }, 1000);
+    btn.innerHTML = '⏳ Sunucu hazırlıyor...';
+    $('mediaResult').innerHTML = `<div class="info-card" style="margin-top:1rem;"><span class="info-icon">⏳</span><p>Video sunucuda indiriliyor ve hazırlanıyor. Uzun videolarda bu birkaç dakika sürebilir, lütfen sayfayı kapatmayın.</p></div>`;
+    try {
+      const params = new URLSearchParams({ url, audio: audioOnly ? '1' : '0', quality: q });
+      const r = await fetch(`${BACKEND}/api/media/prepare?${params}`, { method: 'POST' });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || `Sunucu hatası (${r.status})`);
+      const link = BACKEND + data.url;
+      const a = document.createElement('a'); a.href = link; a.rel = 'noopener'; a.download = data.filename || '';
+      document.body.appendChild(a); a.click(); a.remove();
+      $('mediaResult').innerHTML = `
+        <div class="tool-result" style="margin-top:1rem;">
+          <div class="tool-result-header"><span class="tool-result-title">✅ İndirme Başladı</span></div>
+          <div class="tool-result-content" style="margin-top:0.5rem;">
+            <p style="font-size:0.85rem;"><b>${escapeHtml(data.title || data.filename || '')}</b><br>${data.size ? formatFileSize(data.size) : ''}</p>
+            <p style="font-size:0.8rem;margin-top:0.4rem;">Başlamadıysa: <a href="${link}" download="${escapeHtml(data.filename || '')}" style="color:#a78bfa;">📥 buraya dokunun</a> (bağlantı 10 dk geçerli)</p>
+          </div>
+        </div>`;
+      showToast('✅ İndirme başladı');
+    } catch (err) {
+      const msg = err instanceof TypeError ? 'Sunucuya ulaşılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin (sunucu uyanıyorsa 30 sn sonra).' : err.message;
+      $('mediaResult').innerHTML = `<div class="info-card warning" style="margin-top:1rem;"><span class="info-icon">⚠️</span><p>${escapeHtml(msg)}</p></div>`;
+      showToast('❌ İndirilemedi', true);
+    } finally {
+      clearInterval(tick);
+      btn.disabled = false;
+      btn.innerHTML = audioOnly ? '🎵 Ses İndir' : '⬇️ Video İndir';
+    }
+  });
+}
+
+
+// ═══════════════════════════════════════════════════════════
+// YAPAY ZEKA ARAÇLARI (Gemini, anahtar sunucuda saklı)
+// ═══════════════════════════════════════════════════════════
+
+async function callAi(path, body, btn, busyText) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 120000);
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    const s = Math.round((Date.now() - t0) / 1000);
+    btn.innerHTML = s > 8 ? `⏳ Sunucu uyanıyor... ${s} sn` : busyText;
+  }, 1000);
+  btn.disabled = true; btn.innerHTML = busyText;
+  try {
+    const r = await fetch(BACKEND + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || `Sunucu hatası (${r.status})`);
+    if (data.status !== 'success' || !data.text) throw new Error('Yapay zeka boş yanıt döndürdü, tekrar deneyin.');
+    return data.text.trim();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('Yanıt çok uzun sürdü, tekrar deneyin.');
+    if (e instanceof TypeError) throw new Error('Sunucuya ulaşılamadı. İnternet bağlantınızı kontrol edin.');
+    throw e;
+  } finally { clearTimeout(timer); clearInterval(tick); btn.disabled = false; }
+}
+
+function autoGrow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
+
+function renderAiEmailImprover(workspace) {
+  workspace.innerHTML = `
+    <div class="info-card" style="background: linear-gradient(135deg, #10b98122, #05966922); border-color: #10b981;">
+      <span class="info-icon">🤖</span>
+      <p>Özensiz veya hızlıca yazdığınız metinleri saniyeler içinde <strong>profesyonel, kurumsal ve kusursuz</strong> bir e-postaya dönüştürür. Google Gemini altyapısını kullanır.</p>
+    </div>
+    <div class="tool-input-group" style="margin-top: 1rem;">
+      <label class="tool-label">✍️ Taslak Metniniz</label>
+      <textarea class="tool-input" id="draftInput" rows="5" placeholder="Örn: abi şu işi halledemedik yarın göndericem kusura bakma..."></textarea>
+    </div>
+    <div class="tool-input-group">
+      <label class="tool-label">🎯 İstenen Ton / Üslup</label>
+      <select class="tool-select" id="emailTone">
+        <option value="Çok profesyonel ve ciddi bir kurumsal e-posta">Kurumsal & Ciddi</option>
+        <option value="Profesyonel ama samimi ve kibar bir e-posta">Profesyonel & Samimi</option>
+        <option value="Özür dileyen, durumu açıklayan profesyonel bir e-posta">Özür & Telafi</option>
+        <option value="İkna edici, pazarlama/satış odaklı profesyonel bir e-posta">İkna Edici / Satış</option>
+        <option value="Kısa ve net, gereksiz kelime içermeyen bir iş mesajı">Kısa & Net</option>
+        <option value="Akıcı ve profesyonel İngilizce bir e-posta (metni İngilizceye çevirerek)">İngilizce E-posta</option>
+      </select>
+    </div>
+    <div class="tool-btn-row">
+      <button class="tool-btn tool-btn-primary" id="improveBtn" disabled style="background: linear-gradient(135deg, #10b981, #059669); border-color: #059669;">✨ Profesyonelleştir</button>
+    </div>
+    <div id="aiResultContainer" style="display: none; margin-top: 1.5rem;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
+        <label class="tool-label" style="margin: 0;">✅ Profesyonel Sonuç</label>
+        <button id="copyAiBtn" class="copy-btn">📋 Kopyala</button>
+      </div>
+      <textarea class="tool-input" id="aiOutput" rows="8" style="background-color: #1e293b; border-color: #10b98155; color: #f8fafc;"></textarea>
+    </div>`;
+  $('draftInput').addEventListener('input', function () { $('improveBtn').disabled = !this.value.trim(); autoGrow(this); });
+  $('copyAiBtn').addEventListener('click', () => { if ($('aiOutput').value) copyText($('aiOutput').value, $('copyAiBtn')); });
+  $('improveBtn').addEventListener('click', async () => {
+    const draftText = $('draftInput').value.trim();
+    if (!draftText) return;
+    try {
+      const text = await callAi('/api/ai/email', { draftText, tone: $('emailTone').value }, $('improveBtn'), '⏳ Yapay zeka yazıyor...');
+      $('aiOutput').value = text;
+      $('aiResultContainer').style.display = 'block';
+      autoGrow($('aiOutput'));
+      showToast('✨ E-postanız profesyonelleştirildi');
+    } catch (e) { showToast('❌ ' + e.message, true); }
+    finally { $('improveBtn').innerHTML = '✨ Profesyonelleştir'; }
+  });
+}
+
+function renderAiChat(workspace) {
+  const history = [];
+  workspace.innerHTML = `
+    <div class="info-card" style="background: linear-gradient(135deg, #10b98122, #05966922); border-color: #10b981;">
+      <span class="info-icon">💬</span>
+      <p>Yapay zekaya istediğiniz soruyu sorun. Önceki sorularınızı hatırlar, böylece devam soruları sorabilirsiniz. Arka planda <strong>Google Gemini</strong> kullanılır.</p>
+    </div>
+    <div id="chatLog" style="display:flex;flex-direction:column;gap:0.6rem;margin-top:1rem;"></div>
+    <div class="tool-input-group" style="margin-top: 1rem;">
+      <label class="tool-label">Soru veya İsteğiniz</label>
+      <textarea class="tool-input" id="askInput" rows="3" placeholder="Örn: Fiber optik kabloda OTDR ölçümü nasıl yorumlanır?"></textarea>
+      <div style="font-size:0.7rem;color:var(--text-secondary);margin-top:0.25rem;">Ctrl+Enter ile gönder</div>
+    </div>
+    <div class="tool-btn-row">
+      <button class="tool-btn tool-btn-primary" id="askBtn" disabled style="background: linear-gradient(135deg, #10b981, #059669); border-color: #059669;">🚀 Gönder</button>
+      <button class="tool-btn tool-btn-secondary" id="newChatBtn" style="display:none;">🗑 Yeni Sohbet</button>
+    </div>`;
+  const bubble = (role, text) => {
+    const d = document.createElement('div');
+    d.style.cssText = `padding:0.7rem 0.85rem;border-radius:12px;white-space:pre-wrap;line-height:1.55;font-size:0.85rem;${role === 'user' ? 'align-self:flex-end;background:#4f46e533;border:1px solid #6366f155;max-width:85%;' : 'background:#1e293b;border:1px solid #10b98155;color:#f8fafc;'}`;
+    d.textContent = text;
+    if (role !== 'user') {
+      const b = document.createElement('button'); b.className = 'copy-btn'; b.textContent = '📋 Kopyala'; b.style.cssText = 'display:block;margin-top:0.5rem;';
+      b.addEventListener('click', () => copyText(text, b)); d.appendChild(b);
+    }
+    $('chatLog').appendChild(d);
+    d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+  const send = async () => {
+    const question = $('askInput').value.trim();
+    if (!question || $('askBtn').disabled) return;
+    bubble('user', question);
+    $('askInput').value = ''; $('askBtn').disabled = true;
+    try {
+      const text = await callAi('/api/ai/ask', { question, history: history.slice(-8) }, $('askBtn'), '⏳ Düşünüyor...');
+      history.push({ role: 'user', text: question }, { role: 'model', text });
+      bubble('model', text);
+      $('newChatBtn').style.display = '';
+    } catch (e) { showToast('❌ ' + e.message, true); $('askInput').value = question; }
+    finally { $('askBtn').innerHTML = '🚀 Gönder'; $('askBtn').disabled = !$('askInput').value.trim(); }
+  };
+  $('askInput').addEventListener('input', function () { $('askBtn').disabled = !this.value.trim(); autoGrow(this); });
+  $('askInput').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+  $('askBtn').addEventListener('click', send);
+  $('newChatBtn').addEventListener('click', () => { history.length = 0; $('chatLog').innerHTML = ''; $('newChatBtn').style.display = 'none'; });
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3905,25 +3095,7 @@ function showTextResult(containerId, text) {
       <div class="tool-result-content" id="resultContent">${escapeHtml(text)}</div>
     </div>`;
 
-  $('copyResultBtn').addEventListener('click', () => {
-    navigator.clipboard.writeText(text).then(() => {
-      $('copyResultBtn').classList.add('copied');
-      $('copyResultBtn').textContent = '✅ Kopyalandı';
-      setTimeout(() => {
-        $('copyResultBtn').classList.remove('copied');
-        $('copyResultBtn').textContent = '📋 Kopyala';
-      }, 2000);
-    }).catch(() => {
-      // Fallback
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      showToast('📋 Kopyalandı');
-    });
-  });
+  $('copyResultBtn').addEventListener('click', () => copyText(text, $('copyResultBtn')));
 }
 
 function escapeHtml(text) {

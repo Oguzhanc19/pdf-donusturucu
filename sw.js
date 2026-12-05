@@ -1,13 +1,12 @@
-const CACHE_NAME = 'basitlestirici-v19';
+const CACHE_NAME = 'basitlestirici-v20';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './app.js',
-  './jspdf.umd.min.js',
-  './pdf-lib.min.js',
-  './mammoth.min.js',
+  './manifest.json',
   './icon-512.png'
+  // vendor/ altındaki kütüphaneler ilk kullanımda önbelleğe alınır (çevrimdışı da çalışır)
 ];
 
 // Install — cache all core assets
