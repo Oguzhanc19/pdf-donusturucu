@@ -3238,6 +3238,9 @@ function renderPanoAktar(workspace) {
   `;
 
   const getKey = () => $('panoKey').value.trim();
+  // Sunucuya giden anahtar: Türkçe harfler (ş, ğ, ı...) istek başlığında kullanılamadığı için kodlanır.
+  // İngilizce harf/rakamdan oluşan eski anahtarlar aynen kalır, yani mevcut kutular bozulmaz.
+  const sendKey = () => encodeURIComponent(getKey().normalize('NFC'));
   let items = { texts: [], files: [] };
 
   $('panoKeyShow').addEventListener('click', () => {
@@ -3297,7 +3300,7 @@ function renderPanoAktar(workspace) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', PANO_API + '/upload');
-      xhr.setRequestHeader('X-Pano-Key', getKey());
+      xhr.setRequestHeader('X-Pano-Key', sendKey());
       xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       const t0 = Date.now();
@@ -3325,7 +3328,7 @@ function renderPanoAktar(workspace) {
     if (!text.trim() || !needKey()) return;
     const btn = $('panoSendText'); btn.disabled = true; btn.textContent = '⏳';
     try {
-      const fd = new FormData(); fd.append('key', getKey()); fd.append('text', text);
+      const fd = new FormData(); fd.append('key', sendKey()); fd.append('text', text);
       const r = await fetch(PANO_API + '/text', { method: 'POST', body: fd });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'Gönderilemedi');
       $('panoText').value = '';
@@ -3344,7 +3347,7 @@ function renderPanoAktar(workspace) {
     }
     if (!silent) $('panoStatus').textContent = '⏳ Yükleniyor... (sunucu uykudaysa ilk açılış ~30-50 sn sürebilir)';
     try {
-      const r = await fetch(PANO_API + '/data', { headers: { 'X-Pano-Key': getKey() } });
+      const r = await fetch(PANO_API + '/data', { headers: { 'X-Pano-Key': sendKey() } });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'Alınamadı');
       const data = await r.json();
       const now = Date.now();
@@ -3395,7 +3398,7 @@ function renderPanoAktar(workspace) {
       if (t) { navigator.clipboard.writeText(t.content); showToast('✅ Panoya kopyalandı'); }
     }));
     list.querySelectorAll('.pano-del').forEach(b => b.addEventListener('click', async () => {
-      await fetch(PANO_API + '/' + b.dataset.id, { method: 'DELETE', headers: { 'X-Pano-Key': getKey() } }).catch(() => {});
+      await fetch(PANO_API + '/' + b.dataset.id, { method: 'DELETE', headers: { 'X-Pano-Key': sendKey() } }).catch(() => {});
       showToast('🗑 Silindi'); load(true);
     }));
   }
@@ -3404,7 +3407,7 @@ function renderPanoAktar(workspace) {
     const old = btn.textContent; btn.disabled = true; btn.textContent = '⏳';
     try {
       // Kısa ömürlü link al, tarayıcı dosyayı doğrudan indirsin (1 GB'lık dosya belleğe alınmaz)
-      const r = await fetch(PANO_API + '/link/' + id, { method: 'POST', headers: { 'X-Pano-Key': getKey() } });
+      const r = await fetch(PANO_API + '/link/' + id, { method: 'POST', headers: { 'X-Pano-Key': sendKey() } });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'İndirilemedi');
       const { url } = await r.json();
       const a = document.createElement('a');
