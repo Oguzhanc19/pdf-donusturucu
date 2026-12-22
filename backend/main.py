@@ -1,9 +1,8 @@
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Header, Request
 import time
 import asyncio
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-import yt_dlp
 import os
 import uuid
 import secrets
@@ -76,11 +75,13 @@ os.makedirs(MEDIA_DIR, exist_ok=True)
 media_tokens = {}  # token -> {"path", "filename", "expires"}
 media_semaphore = asyncio.Semaphore(2)
 
-try:
-    import imageio_ffmpeg
-    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-except Exception:
-    FFMPEG = None
+# yt-dlp ve ffmpeg yalnızca video indirilirken yüklenir: uyuyan sunucu daha çabuk açılır.
+def _ffmpeg_path():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
 
 def _media_cleanup():
     now = time.time()
@@ -100,6 +101,8 @@ def _friendly_ytdlp_error(msg: str) -> str:
     return "İndirilemedi: " + msg.replace("ERROR: ", "")[:200]
 
 def _ytdlp_download(url: str, audio: bool, quality: str, fmt: str) -> dict:
+    import yt_dlp
+    FFMPEG = _ffmpeg_path()
     file_id = str(uuid.uuid4())
     opts = {
         "outtmpl": os.path.join(MEDIA_DIR, f"{file_id}.%(ext)s"),
@@ -144,10 +147,9 @@ async def media_prepare(url: str, audio: str = "0", quality: str = "720"):
             res = await asyncio.wait_for(asyncio.to_thread(_ytdlp_download, url, is_audio, quality, fmt), timeout=900)
         except asyncio.TimeoutError:
             raise HTTPException(status_code=504, detail="İndirme 15 dakikadan uzun sürdü ve iptal edildi.")
-        except yt_dlp.utils.DownloadError as e:
-            raise HTTPException(status_code=400, detail=_friendly_ytdlp_error(str(e)))
         except Exception as e:
-            raise HTTPException(status_code=500, detail=_friendly_ytdlp_error(str(e)))
+            code = 400 if type(e).__name__ == "DownloadError" else 500
+            raise HTTPException(status_code=code, detail=_friendly_ytdlp_error(str(e)))
     token = secrets.token_urlsafe(24)
     media_tokens[token] = {"path": res["path"], "filename": res["filename"], "expires": time.time() + 600}
     return {"status": "success", "url": f"/api/media/file/{token}", "filename": res["filename"], "title": res["title"], "size": res["size"]}
@@ -171,8 +173,11 @@ async def download_media(url: str, isAudioOnly: str = "false"):
 # Yapay zeka (Google Gemini) — anahtar sunucu ortam değişkeninde
 # ─────────────────────────────────────────────────────────────
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
-_working_model = {"name": None}
+# Hızlı modeller önce. Biri meşgulse, kotası dolduysa ya da kapatıldıysa sıradakine geçilir.
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash"]
+GEMINI_READ_TIMEOUT = 12   # saniye: bir model bu kadar sessiz kalırsa sıradaki denenir
+GEMINI_TOTAL_BUDGET = 40   # saniye: ilk kelime için toplam bekleme sınırı
+_model_state = {"last_ok": None, "cooldown": {}}
 
 class EmailRequest(BaseModel):
     draftText: str
@@ -186,73 +191,146 @@ class AskRequest(BaseModel):
     question: str
     history: list[ChatTurn] = []
 
-def _gemini_call(model: str, contents: list, system: str) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    payload = {"contents": contents, "systemInstruction": {"parts": [{"text": system}]}, "generationConfig": {"temperature": 0.7}}
+class AiError(Exception):
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.status = status
+
+def _gemini_open(model: str, contents: list, system: str):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
+    payload = {"contents": contents, "systemInstruction": {"parts": [{"text": system}]}}
+    if model == "gemini-3.8-flash":
+        payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "LOW"}}
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        result = json.loads(r.read().decode("utf-8"))
-    cand = (result.get("candidates") or [{}])[0]
-    parts = cand.get("content", {}).get("parts") or []
-    text = "".join(p.get("text", "") for p in parts).strip()
-    if not text:
-        reason = cand.get("finishReason") or result.get("promptFeedback", {}).get("blockReason") or "boş yanıt"
-        raise ValueError(f"Model yanıt üretmedi ({reason})")
-    return text
+    return urllib.request.urlopen(req, timeout=GEMINI_READ_TIMEOUT)
 
-def _gemini(contents: list, system: str) -> str:
+def _gemini_chunks(model: str, contents: list, system: str):
+    """Modelin yazdığı metni parça parça verir."""
+    got, reason = False, ""
+    with _gemini_open(model, contents, system) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data = json.loads(line[5:])
+            if data.get("error"):
+                raise ValueError(data["error"].get("message", "model hatası"))
+            cand = (data.get("candidates") or [{}])[0]
+            reason = cand.get("finishReason") or data.get("promptFeedback", {}).get("blockReason") or reason
+            for part in cand.get("content", {}).get("parts") or []:
+                if part.get("text") and not part.get("thought"):
+                    got = True
+                    yield part["text"]
+    if not got:
+        raise ValueError(f"Model yanıt üretmedi ({reason or 'boş yanıt'})")
+    if not reason:
+        raise ValueError("bağlantı yarıda kesildi")
+
+def _gemini_stream(contents: list, system: str):
     if not GEMINI_API_KEY:
-        raise HTTPException(status_code=500, detail="Sunucuda GEMINI_API_KEY tanımlı değil.")
-    order = ([_working_model["name"]] if _working_model["name"] else []) + [m for m in GEMINI_MODELS if m != _working_model["name"]]
-    last = ""
-    for model in order:
-        try:
-            text = _gemini_call(model, contents, system)
-            _working_model["name"] = model
-            return text
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "ignore")
-            try: last = json.loads(body).get("error", {}).get("message", body)
-            except Exception: last = body
-            print(f"Gemini {model} HTTP {e.code}: {last[:300]}")
-            if e.code in (400, 401, 403) and "API key" in last:
-                raise HTTPException(status_code=500, detail="Gemini API anahtarı geçersiz veya süresi dolmuş.")
-            if e.code == 429:
-                last = "Yapay zeka kullanım kotası doldu, biraz sonra tekrar deneyin."
-            continue
-        except Exception as e:
-            last = str(e)
-            print(f"Gemini {model} hata: {last[:300]}")
-            continue
-    raise HTTPException(status_code=502, detail=f"Yapay zeka yanıt veremedi. {last[:300]}")
+        raise AiError("Sunucuda GEMINI_API_KEY tanımlı değil.", 500)
+    started, last, quota = time.time(), "", 0
+    for attempt in range(2):
+        cool = _model_state["cooldown"]
+        order = sorted(GEMINI_MODELS, key=lambda m: (cool.get(m, 0) > time.time(), m != _model_state["last_ok"]))
+        if attempt:
+            time.sleep(1.5)
+        for model in order:
+            if time.time() - started > GEMINI_TOTAL_BUDGET - GEMINI_READ_TIMEOUT:
+                break
+            t0, wrote = time.time(), False
+            try:
+                for text in _gemini_chunks(model, contents, system):
+                    if not wrote:
+                        wrote = True
+                        _model_state["last_ok"] = model
+                        cool.pop(model, None)
+                        print(f"Gemini {model}: ilk kelime {time.time() - t0:.1f} sn", flush=True)
+                    yield text
+                return
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", "ignore")
+                try: last = json.loads(body).get("error", {}).get("message", body)
+                except Exception: last = body
+                print(f"Gemini {model} HTTP {e.code}: {last[:300]}", flush=True)
+                if e.code in (400, 401, 403) and "api key" in last.lower():
+                    raise AiError("Gemini API anahtarı geçersiz veya süresi dolmuş. Render'daki GEMINI_API_KEY değerini yenileyin.", 500)
+                quota += e.code == 429
+                cool[model] = time.time() + (3600 if e.code == 404 else 60)
+            except Exception as e:
+                last = str(e)
+                print(f"Gemini {model} hata ({time.time() - t0:.1f} sn): {last[:300]}", flush=True)
+                if wrote:
+                    raise AiError("Yanıt yarıda kesildi.")
+                cool[model] = time.time() + 60
+        if quota >= len(GEMINI_MODELS):
+            raise AiError("Yapay zekanın ücretsiz kullanım kotası doldu. Biraz sonra tekrar deneyin.", 429)
+    raise AiError("Yapay zeka şu an yanıt vermiyor, birkaç dakika sonra tekrar deneyin.")
 
-@app.post("/api/ai/email")
-async def improve_email(req: EmailRequest):
+def _ndjson(contents: list, system: str):
+    def line(obj): return json.dumps(obj, ensure_ascii=False) + "\n"
+    def gen():
+        yield line({"start": True})  # sunucu uyandı, model düşünüyor
+        try:
+            for text in _gemini_stream(contents, system):
+                yield line({"t": text})
+            yield line({"done": True})
+        except AiError as e:
+            yield line({"error": str(e)})
+        except Exception as e:
+            print(f"Yapay zeka beklenmeyen hata: {e}", flush=True)
+            yield line({"error": "Beklenmeyen bir hata oluştu, tekrar deneyin."})
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+async def _full_text(contents: list, system: str) -> dict:
+    try:
+        text = await asyncio.to_thread(lambda: "".join(_gemini_stream(contents, system)))
+    except AiError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    return {"status": "success", "text": text.strip()}
+
+def _email_prompt(req: EmailRequest):
     if not req.draftText.strip():
         raise HTTPException(status_code=400, detail="Metin boş.")
     system = ("Sen uzman bir metin yazarı ve kurumsal iletişim danışmanısın. Kullanıcının aceleyle, özensiz veya günlük dille "
               "yazdığı metni, istenen tonda, doğrudan gönderilebilecek bir e-posta/mesaja dönüştür. Uygunsa bir konu satırı ekle. "
-              "Açıklama, yorum veya 'İşte metniniz' gibi giriş cümleleri yazma; sadece son metni ver. Uydurma bilgi ekleme.")
+              "Açıklama, yorum veya 'İşte metniniz' gibi giriş cümleleri yazma; sadece son metni ver. Uydurma bilgi ekleme. "
+              "Düz metin yaz, Markdown işareti kullanma.")
     prompt = f"İstenen ton: {req.tone}\n\nKullanıcının metni:\n\"\"\"\n{req.draftText[:8000]}\n\"\"\""
-    text = await asyncio.to_thread(_gemini, [{"role": "user", "parts": [{"text": prompt}]}], system)
-    return {"status": "success", "text": text}
+    return [{"role": "user", "parts": [{"text": prompt}]}], system
+
+def _ask_prompt(req: AskRequest):
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="Soru boş.")
+    system = ("Sen kullanıcının sorularına yardımcı olan, Türkçe konuşan, net ve doğru cevaplar veren bir asistansın. "
+              "Önce sorunun cevabını ver, gereksiz uzatma. Emin olmadığın konularda bunu belirt. "
+              "Düz metin yaz; **kalın** ve # başlık gibi Markdown işaretleri kullanma.")
+    contents = [{"role": "model" if t.role == "model" else "user", "parts": [{"text": t.text[:6000]}]} for t in req.history[-8:]]
+    contents.append({"role": "user", "parts": [{"text": req.question[:8000]}]})
+    return contents, system
+
+@app.post("/api/ai/email/stream")
+def improve_email_stream(req: EmailRequest):
+    return _ndjson(*_email_prompt(req))
+
+@app.post("/api/ai/ask/stream")
+def ask_ai_stream(req: AskRequest):
+    return _ndjson(*_ask_prompt(req))
+
+# Uygulamanın önbellekte kalmış eski sürümleri için
+@app.post("/api/ai/email")
+async def improve_email(req: EmailRequest):
+    return await _full_text(*_email_prompt(req))
 
 @app.post("/api/ai/ask")
 async def ask_ai(req: AskRequest):
-    if not req.question.strip():
-        raise HTTPException(status_code=400, detail="Soru boş.")
-    system = "Sen kullanıcının sorularına yardımcı olan, Türkçe konuşan, net ve doğru cevaplar veren bir asistansın. Emin olmadığın konularda bunu belirt."
-    contents = []
-    for t in req.history[-8:]:
-        contents.append({"role": "model" if t.role == "model" else "user", "parts": [{"text": t.text[:6000]}]})
-    contents.append({"role": "user", "parts": [{"text": req.question[:8000]}]})
-    text = await asyncio.to_thread(_gemini, contents, system)
-    return {"status": "success", "text": text}
+    return await _full_text(*_ask_prompt(req))
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "ffmpeg": bool(FFMPEG), "gemini_key": bool(GEMINI_API_KEY), "model": _working_model["name"], "yt_dlp": yt_dlp.version.__version__}
+    return {"status": "ok", "gemini_key": bool(GEMINI_API_KEY), "model": _model_state["last_ok"]}
 
 # --- Pano (Clipboard) Endpoints ---
 # Her kullanıcı kendi "Aktarma Anahtarı" ile çalışır. Anahtar sunucuda sadece

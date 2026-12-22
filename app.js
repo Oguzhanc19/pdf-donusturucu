@@ -2962,26 +2962,77 @@ function renderUrlDownloader(workspace, audioOnly) {
 // YAPAY ZEKA ARAÇLARI (Gemini, anahtar sunucuda saklı)
 // ═══════════════════════════════════════════════════════════
 
-async function callAi(path, body, btn, busyText) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 120000);
+// Sunucu bir süre kullanılmayınca uyur. Araç açılır açılmaz uyandırılır ki
+// siz soruyu yazarken hazır olsun; araç açık kaldıkça da uyanık tutulur.
+let _aiPing = null;
+function wakeAiServer(rootId) {
+  const ping = () => fetch(BACKEND + '/api/health').catch(() => {});
+  clearInterval(_aiPing);
+  ping();
+  _aiPing = setInterval(() => {
+    if (!document.getElementById(rootId)) return clearInterval(_aiPing);
+    if (!document.hidden) ping();
+  }, 5 * 60 * 1000);
+}
+
+// Yanıtı yazıldıkça alır. onStatus: bekleme durumu, onText: o ana kadarki metin.
+async function streamAi(path, body, { onStatus, onText, signal }) {
   const t0 = Date.now();
-  const tick = setInterval(() => {
+  let started = false, text = '';
+  const report = () => {
     const s = Math.round((Date.now() - t0) / 1000);
-    btn.innerHTML = s > 8 ? `⏳ Sunucu uyanıyor... ${s} sn` : busyText;
-  }, 1000);
-  btn.disabled = true; btn.innerHTML = busyText;
+    onStatus(started ? 'Düşünüyor…' : s < 4 ? 'Gönderiliyor…' : `Sunucu uyanıyor… ${s} sn (ilk soruda 1 dakikayı bulabilir)`);
+  };
+  report();
+  const tick = setInterval(() => { if (!text) report(); }, 1000);
   try {
-    const r = await fetch(BACKEND + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.detail || `Sunucu hatası (${r.status})`);
-    if (data.status !== 'success' || !data.text) throw new Error('Yapay zeka boş yanıt döndürdü, tekrar deneyin.');
-    return data.text.trim();
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error('Yanıt çok uzun sürdü, tekrar deneyin.');
-    if (e instanceof TypeError) throw new Error('Sunucuya ulaşılamadı. İnternet bağlantınızı kontrol edin.');
-    throw e;
-  } finally { clearTimeout(timer); clearInterval(tick); btn.disabled = false; }
+    for (let attempt = 0; ; attempt++) {
+      const ctrl = new AbortController();
+      const stop = () => ctrl.abort();
+      if (signal.aborted) stop();
+      signal.addEventListener('abort', stop);
+      let idle, timedOut = false;
+      const arm = ms => { clearTimeout(idle); idle = setTimeout(() => { timedOut = true; ctrl.abort(); }, ms); };
+      try {
+        arm(90000); // uyuyan sunucunun açılması için
+        const r = await fetch(BACKEND + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
+        if (!r.ok) {
+          const d = await r.json().catch(() => ({}));
+          const err = new Error(typeof d.detail === 'string' ? d.detail : `Sunucu hatası (${r.status})`);
+          err.retry = [502, 503, 504].includes(r.status) && !d.detail;
+          throw err;
+        }
+        const reader = r.body.getReader(), dec = new TextDecoder();
+        let buf = '', finished = false;
+        while (!finished) {
+          arm(50000);
+          const { done, value } = await reader.read();
+          buf += done ? dec.decode() : dec.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop();
+          for (const l of lines) {
+            if (!l.trim()) continue;
+            const m = JSON.parse(l);
+            if (m.start) { started = true; report(); }
+            if (m.t) { text += m.t; onText(text); }
+            if (m.error) throw new Error(m.error);
+            if (m.done) finished = true;
+          }
+          if (done && !finished) throw Object.assign(new Error('Bağlantı yarıda koptu.'), { retry: true });
+        }
+        return text.trim();
+      } catch (e) {
+        if (signal.aborted) throw Object.assign(new Error('Durduruldu.'), { stopped: true, partial: text });
+        const network = e instanceof TypeError;
+        if (!text && attempt === 0 && !timedOut && (network || e.retry)) {
+          started = false;
+          await new Promise(res => setTimeout(res, 2500));
+          continue; // bir kez kendiliğinden tekrar dene
+        }
+        throw Object.assign(new Error(timedOut ? 'Yanıt çok uzun sürdü.' : network ? 'Sunucuya ulaşılamadı. İnternet bağlantınızı kontrol edin.' : e.message), { partial: text });
+      } finally { clearTimeout(idle); signal.removeEventListener('abort', stop); }
+    }
+  } finally { clearInterval(tick); }
 }
 
 function autoGrow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
@@ -3019,17 +3070,22 @@ function renderAiEmailImprover(workspace) {
     </div>`;
   $('draftInput').addEventListener('input', function () { $('improveBtn').disabled = !this.value.trim(); autoGrow(this); });
   $('copyAiBtn').addEventListener('click', () => { if ($('aiOutput').value) copyText($('aiOutput').value, $('copyAiBtn')); });
-  $('improveBtn').addEventListener('click', async () => {
-    const draftText = $('draftInput').value.trim();
+  wakeAiServer('draftInput');
+  const btn = $('improveBtn'), out = $('aiOutput'), box = $('aiResultContainer'), draft = $('draftInput');
+  btn.addEventListener('click', async () => {
+    const draftText = draft.value.trim();
     if (!draftText) return;
+    btn.disabled = true;
     try {
-      const text = await callAi('/api/ai/email', { draftText, tone: $('emailTone').value }, $('improveBtn'), '⏳ Yapay zeka yazıyor...');
-      $('aiOutput').value = text;
-      $('aiResultContainer').style.display = 'block';
-      autoGrow($('aiOutput'));
+      const text = await streamAi('/api/ai/email/stream', { draftText, tone: $('emailTone').value }, {
+        signal: new AbortController().signal,
+        onStatus: s => { btn.textContent = '⏳ ' + s; },
+        onText: t => { btn.textContent = '✍️ Yazıyor…'; box.style.display = 'block'; out.value = t; autoGrow(out); },
+      });
+      out.value = text; autoGrow(out);
       showToast('✨ E-postanız profesyonelleştirildi');
-    } catch (e) { showToast('❌ ' + e.message, true); }
-    finally { $('improveBtn').innerHTML = '✨ Profesyonelleştir'; }
+    } catch (e) { showToast('❌ ' + e.message + (e.partial ? ' Metin eksik olabilir.' : ''), true); }
+    finally { btn.textContent = '✨ Profesyonelleştir'; btn.disabled = !draft.value.trim(); }
   });
 }
 
@@ -3048,36 +3104,62 @@ function renderAiChat(workspace) {
     </div>
     <div class="tool-btn-row">
       <button class="tool-btn tool-btn-primary" id="askBtn" disabled style="background: linear-gradient(135deg, #10b981, #059669); border-color: #059669;">🚀 Gönder</button>
+      <button class="tool-btn tool-btn-secondary" id="stopBtn" style="display:none;">⏹ Durdur</button>
       <button class="tool-btn tool-btn-secondary" id="newChatBtn" style="display:none;">🗑 Yeni Sohbet</button>
     </div>`;
+  wakeAiServer('chatLog');
+  const log = $('chatLog'), input = $('askInput'), askBtn = $('askBtn'), stopBtn = $('stopBtn'), newBtn = $('newChatBtn');
+  let ctrl = null; // yanıt sürerken dolu
+  const syncBtn = () => { askBtn.disabled = !!ctrl || !input.value.trim(); };
+  const smallBtn = (label, fn) => {
+    const b = document.createElement('button');
+    b.className = 'copy-btn'; b.textContent = label; b.style.cssText = 'margin:0.5rem 0.4rem 0 0;';
+    b.addEventListener('click', () => fn(b));
+    return b;
+  };
   const bubble = (role, text) => {
-    const d = document.createElement('div');
-    d.style.cssText = `padding:0.7rem 0.85rem;border-radius:12px;white-space:pre-wrap;line-height:1.55;font-size:0.85rem;${role === 'user' ? 'align-self:flex-end;background:#4f46e533;border:1px solid #6366f155;max-width:85%;' : 'background:#1e293b;border:1px solid #10b98155;color:#f8fafc;'}`;
-    d.textContent = text;
-    if (role !== 'user') {
-      const b = document.createElement('button'); b.className = 'copy-btn'; b.textContent = '📋 Kopyala'; b.style.cssText = 'display:block;margin-top:0.5rem;';
-      b.addEventListener('click', () => copyText(text, b)); d.appendChild(b);
-    }
-    $('chatLog').appendChild(d);
+    const d = document.createElement('div'), body = document.createElement('div');
+    d.style.cssText = `padding:0.7rem 0.85rem;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font-size:0.85rem;${role === 'user' ? 'align-self:flex-end;background:#4f46e533;border:1px solid #6366f155;max-width:85%;' : 'background:#1e293b;border:1px solid #10b98155;color:#f8fafc;'}`;
+    body.textContent = text;
+    d.appendChild(body); log.appendChild(d);
     d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    return { d, body };
   };
-  const send = async () => {
-    const question = $('askInput').value.trim();
-    if (!question || $('askBtn').disabled) return;
-    bubble('user', question);
-    $('askInput').value = ''; $('askBtn').disabled = true;
+  const ask = async question => {
+    const my = ctrl = new AbortController();
+    syncBtn(); stopBtn.style.display = ''; newBtn.style.display = 'none';
+    const { d, body } = bubble('model', '');
+    body.style.opacity = '0.7';
     try {
-      const text = await callAi('/api/ai/ask', { question, history: history.slice(-8) }, $('askBtn'), '⏳ Düşünüyor...');
+      const text = await streamAi('/api/ai/ask/stream', { question, history: history.slice(-8) }, {
+        signal: my.signal,
+        onStatus: s => { body.textContent = '⏳ ' + s; },
+        onText: t => { body.style.opacity = ''; body.textContent = t; },
+      });
+      body.textContent = text;
       history.push({ role: 'user', text: question }, { role: 'model', text });
-      bubble('model', text);
-      $('newChatBtn').style.display = '';
-    } catch (e) { showToast('❌ ' + e.message, true); $('askInput').value = question; }
-    finally { $('askBtn').innerHTML = '🚀 Gönder'; $('askBtn').disabled = !$('askInput').value.trim(); }
+      d.appendChild(smallBtn('📋 Kopyala', b => copyText(text, b)));
+    } catch (e) {
+      body.style.opacity = '';
+      const note = (e.stopped ? '⏹ ' : '⚠️ ') + e.message;
+      body.textContent = e.partial ? e.partial + '\n\n' + note : note;
+      d.appendChild(smallBtn('🔄 Tekrar dene', () => { if (!ctrl) { d.remove(); ask(question); } }));
+    } finally {
+      ctrl = null; stopBtn.style.display = 'none'; newBtn.style.display = ''; syncBtn();
+    }
   };
-  $('askInput').addEventListener('input', function () { $('askBtn').disabled = !this.value.trim(); autoGrow(this); });
+  const send = () => {
+    const question = input.value.trim();
+    if (!question || ctrl) return;
+    bubble('user', question);
+    input.value = ''; autoGrow(input);
+    ask(question);
+  };
+  stopBtn.addEventListener('click', () => { if (ctrl) ctrl.abort(); });
+  input.addEventListener('input', () => { syncBtn(); autoGrow(input); });
   $('askInput').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
-  $('askBtn').addEventListener('click', send);
-  $('newChatBtn').addEventListener('click', () => { history.length = 0; $('chatLog').innerHTML = ''; $('newChatBtn').style.display = 'none'; });
+  askBtn.addEventListener('click', send);
+  newBtn.addEventListener('click', () => { history.length = 0; log.innerHTML = ''; newBtn.style.display = 'none'; });
 }
 
 // ═══════════════════════════════════════════════════════════
