@@ -3458,7 +3458,9 @@ function renderPanoAktar(workspace) {
         <span class="pano-left" data-exp="${expires}" style="font-variant-numeric:tabular-nums; font-size:0.8rem; color:#fbbf24; min-width:2.6rem; text-align:right;">${panoFmtTime(Math.max(0, Math.round((expires - now) / 1000)))}</span>
         <button class="pano-del" data-id="${id}" title="Sil" style="background:none; border:none; cursor:pointer; font-size:1rem;">🗑</button>
       </div>`;
+    const total = files.reduce((n, f) => n + f.size, 0);
     list.innerHTML =
+      (files.length > 1 ? `<button class="tool-btn tool-btn-primary" id="panoZip" style="width:100%; margin-bottom:0.75rem;">📦 Tümünü indir (ZIP) · ${files.length} dosya, ${panoFmtSize(total)}</button>` : '') +
       files.map(f => row(`
         <span style="font-size:1.4rem;">📄</span>
         <div style="flex:1; min-width:0;">
@@ -3474,6 +3476,8 @@ function renderPanoAktar(workspace) {
         </div>
         <button class="tool-btn pano-copy" data-id="${t.id}" style="padding:0.4rem 0.8rem; flex:0 0 auto; width:auto;">📋</button>`, t.id, t.expires)).join('');
 
+    const zipBtn = $('panoZip');
+    if (zipBtn) zipBtn.addEventListener('click', () => startDownload('/zip', 'aktarilan_dosyalar.zip', zipBtn));
     list.querySelectorAll('.pano-dl').forEach(b => b.addEventListener('click', () => download(b.dataset.id, b.dataset.name, b)));
     list.querySelectorAll('.pano-copy').forEach(b => b.addEventListener('click', () => {
       const t = items.texts.find(x => x.id === b.dataset.id);
@@ -3485,11 +3489,13 @@ function renderPanoAktar(workspace) {
     }));
   }
 
-  async function download(id, name, btn) {
+  const download = (id, name, btn) => startDownload('/link/' + id, name, btn);
+
+  async function startDownload(path, name, btn) {
     const old = btn.textContent; btn.disabled = true; btn.textContent = '⏳';
     try {
       // Kısa ömürlü link al, tarayıcı dosyayı doğrudan indirsin (1 GB'lık dosya belleğe alınmaz)
-      const r = await fetch(PANO_API + '/link/' + id, { method: 'POST', headers: { 'X-Pano-Key': sendKey() } });
+      const r = await fetch(PANO_API + path, { method: 'POST', headers: { 'X-Pano-Key': sendKey() } });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'İndirilemedi');
       const { url } = await r.json();
       const a = document.createElement('a');

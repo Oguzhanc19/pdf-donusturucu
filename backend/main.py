@@ -9,6 +9,7 @@ import secrets
 import json
 import urllib.request
 import urllib.error
+import zipfile
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -479,10 +480,72 @@ async def clipboard_download_link(file_id: str, x_pano_key: str = Header(...)):
             return {"url": f"/api/clipboard/get/{token}"}
     raise HTTPException(status_code=404, detail="Dosya bulunamadı veya süresi doldu")
 
+# Kutudaki tüm dosyalar için tek ZIP linki
+@app.post("/api/clipboard/zip")
+async def clipboard_zip_link(x_pano_key: str = Header(...)):
+    room = _room(x_pano_key)
+    ids = [f["id"] for f in pano_db["files"] if f["room"] == room and _remaining(f) > 0]
+    if not ids:
+        raise HTTPException(status_code=404, detail="İndirilecek dosya yok veya süresi doldu")
+    token = secrets.token_urlsafe(24)
+    download_tokens[token] = (ids, time.time() + 120)
+    return {"url": f"/api/clipboard/get/{token}", "count": len(ids)}
+
+class _ZipSink:
+    """zipfile'ın yazdığı baytları biriktirir; ZIP diske ya da belleğe bütün olarak yazılmaz."""
+    def __init__(self): self.buf = bytearray()
+    def write(self, b): self.buf += b; return len(b)
+    def flush(self): pass
+    def take(self):
+        out, self.buf = bytes(self.buf), bytearray()
+        return out
+
+def _zip_response(files: list):
+    entries, used = [], set()
+    for f in files:
+        # Dosyalar baştan açılır: indirme sürerken 10 dakika dolup silinseler de ZIP eksik kalmaz
+        try: handle = open(f["filepath"], "rb")
+        except OSError: continue
+        base, ext = os.path.splitext(f["filename"].replace("\\", "/").split("/")[-1] or "dosya")
+        name, n = base + ext, 2
+        while name.lower() in used:
+            name, n = f"{base} ({n}){ext}", n + 1
+        used.add(name.lower())
+        info = zipfile.ZipInfo(name, time.localtime(f["timestamp"] + 3 * 3600)[:6])  # Türkiye saati
+        info.external_attr = 0o644 << 16
+        info.file_size = os.fstat(handle.fileno()).st_size
+        entries.append((info, handle))
+    if not entries:
+        raise HTTPException(status_code=404, detail="Dosyaların süresi doldu")
+
+    def gen():
+        sink = _ZipSink()
+        try:
+            with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED) as z:
+                for info, handle in entries:
+                    with z.open(info, "w") as dst:
+                        while chunk := handle.read(1024 * 1024):
+                            dst.write(chunk)
+                            yield sink.take()
+            yield sink.take()
+        finally:
+            for _, handle in entries:
+                handle.close()
+
+    headers = {"Content-Disposition": 'attachment; filename="aktarilan_dosyalar.zip"'}
+    # Boyut önceden bildirilir ki tarayıcı ilerleme yüzdesi gösterebilsin (2 GB üstünde ZIP yapısı değişir)
+    total = 22 + sum(i.file_size + 92 + 2 * len(i.filename.encode("utf-8")) for i, _ in entries)
+    if total < 2_000_000_000:
+        headers["Content-Length"] = str(total)
+    return StreamingResponse(gen(), media_type="application/zip", headers=headers)
+
 @app.get("/api/clipboard/get/{token}")
 async def clipboard_get_by_token(token: str):
     entry = download_tokens.get(token)
     if entry and entry[1] > time.time():
+        if isinstance(entry[0], list):
+            ids = set(entry[0])
+            return _zip_response([f for f in reversed(pano_db["files"]) if f["id"] in ids])
         for f in pano_db["files"]:
             if f["id"] == entry[0] and _remaining(f) > 0 and os.path.exists(f["filepath"]):
                 return FileResponse(path=f["filepath"], filename=f["filename"])
