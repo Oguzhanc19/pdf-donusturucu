@@ -2962,19 +2962,6 @@ function renderUrlDownloader(workspace, audioOnly) {
 // YAPAY ZEKA ARAÇLARI (Gemini, anahtar sunucuda saklı)
 // ═══════════════════════════════════════════════════════════
 
-// Sunucu bir süre kullanılmayınca uyur. Araç açılır açılmaz uyandırılır ki
-// siz soruyu yazarken hazır olsun; araç açık kaldıkça da uyanık tutulur.
-let _aiPing = null;
-function wakeAiServer(rootId) {
-  const ping = () => fetch(BACKEND + '/api/health').catch(() => {});
-  clearInterval(_aiPing);
-  ping();
-  _aiPing = setInterval(() => {
-    if (!document.getElementById(rootId)) return clearInterval(_aiPing);
-    if (!document.hidden) ping();
-  }, 5 * 60 * 1000);
-}
-
 // Yanıtı yazıldıkça alır. onStatus: bekleme durumu, onText: o ana kadarki metin.
 async function streamAi(path, body, { onStatus, onText, signal }) {
   const t0 = Date.now();
@@ -3070,7 +3057,7 @@ function renderAiEmailImprover(workspace) {
     </div>`;
   $('draftInput').addEventListener('input', function () { $('improveBtn').disabled = !this.value.trim(); autoGrow(this); });
   $('copyAiBtn').addEventListener('click', () => { if ($('aiOutput').value) copyText($('aiOutput').value, $('copyAiBtn')); });
-  wakeAiServer('draftInput');
+  wakeServers();
   const btn = $('improveBtn'), out = $('aiOutput'), box = $('aiResultContainer'), draft = $('draftInput');
   btn.addEventListener('click', async () => {
     const draftText = draft.value.trim();
@@ -3107,7 +3094,7 @@ function renderAiChat(workspace) {
       <button class="tool-btn tool-btn-secondary" id="stopBtn" style="display:none;">⏹ Durdur</button>
       <button class="tool-btn tool-btn-secondary" id="newChatBtn" style="display:none;">🗑 Yeni Sohbet</button>
     </div>`;
-  wakeAiServer('chatLog');
+  wakeServers();
   const log = $('chatLog'), input = $('askInput'), askBtn = $('askBtn'), stopBtn = $('stopBtn'), newBtn = $('newChatBtn');
   let ctrl = null; // yanıt sürerken dolu
   const syncBtn = () => { askBtn.disabled = !!ctrl || !input.value.trim(); };
@@ -3526,3 +3513,69 @@ function renderPanoAktar(workspace) {
 
   load();
 }
+
+// ═══════════════════════════════════════════════════════════
+// KARŞILAMA + SUNUCULARI ÖNDEN UYANDIRMA
+// Ücretsiz sunucular 15 dk kullanılmayınca uyur, açılmaları 30-50 sn sürer.
+// Uygulama açılır açılmaz ikisi de uyandırılır; karşılama ekranı bu sırada görünür.
+// ═══════════════════════════════════════════════════════════
+
+const SERVERS = [BACKEND, new URL(PANO_API).origin];
+const WARM_MS = 12 * 60 * 1000; // bu süre içinde yanıt veren sunucu uyanık sayılır
+const _warmAt = {}, _waking = {};
+let _lastUse = Date.now();
+
+function wakeServer(origin) {
+  if (Date.now() - (_warmAt[origin] || 0) < WARM_MS) return Promise.resolve(true);
+  return _waking[origin] = _waking[origin] || (async () => {
+    const end = Date.now() + 120000;
+    while (Date.now() < end) {
+      const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 70000);
+      try {
+        const r = await fetch(origin + '/api/health', { cache: 'no-store', signal: ctrl.signal });
+        if (r.ok) { _warmAt[origin] = Date.now(); return true; }
+      } catch (e) { /* henüz uyanmadı ya da internet yok */ }
+      finally { clearTimeout(timer); }
+      await new Promise(res => setTimeout(res, 3000));
+    }
+    return false;
+  })().finally(() => { delete _waking[origin]; });
+}
+
+let _wakeRun = null;
+function wakeServers() {
+  if (_wakeRun) return _wakeRun;
+  const chip = $('serverChip');
+  const show = (text, hideMs) => {
+    clearTimeout(chip._t);
+    chip.textContent = text; chip.style.display = 'block';
+    if (hideMs) chip._t = setTimeout(() => { chip.style.display = 'none'; }, hideMs);
+  };
+  // Sunucu zaten uyanıksa hiç yazı gösterme
+  const slow = setTimeout(() => show('🟡 Sunucu hazırlanıyor…'), 1500);
+  _wakeRun = Promise.all(SERVERS.map(wakeServer)).then(ok => {
+    clearTimeout(slow);
+    if (!ok.every(Boolean)) show('🔴 Sunucuya ulaşılamadı', 6000);
+    else if (chip.style.display === 'block') show('🟢 Sunucu hazır', 3000);
+    return ok.every(Boolean);
+  }).finally(() => { _wakeRun = null; });
+  return _wakeRun;
+}
+
+function showWelcome() {
+  const w = $('welcome');
+  const h = new Date().getHours();
+  $('welcomeHi').textContent = h < 5 ? 'İyi geceler!' : h < 12 ? 'Günaydın!' : h < 18 ? 'İyi günler!' : h < 22 ? 'İyi akşamlar!' : 'İyi geceler!';
+  w.style.display = 'flex';
+  $('welcomeBtn').focus({ preventScroll: true });
+  $('welcomeBtn').addEventListener('click', () => { w.style.display = 'none'; wakeServers(); });
+}
+
+['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { _lastUse = Date.now(); }, { passive: true }));
+// Uygulamaya geri dönülünce uyumuşsa yeniden uyandır
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { _lastUse = Date.now(); wakeServers(); } });
+// Kullanıldığı sürece uyanık tut; açık unutulan sekme aylık ücretsiz saatleri harcamasın diye 20 dk işlem yoksa bırak
+setInterval(() => { if (!document.hidden && Date.now() - _lastUse < 20 * 60 * 1000) wakeServers(); }, 60 * 1000);
+
+wakeServers();
+showWelcome();

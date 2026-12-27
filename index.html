@@ -196,9 +196,20 @@
   <!-- ─── Toast ───────────────────────────────────────────── -->
   <div class="toast" id="toast"></div>
 
+  <!-- ─── Karşılama (sunucular bu sırada uyanır) ──────────── -->
+  <div id="welcome" role="dialog" aria-modal="true" aria-labelledby="welcomeHi" style="display:none; position:fixed; inset:0; z-index:9000; align-items:center; justify-content:center; padding:1.5rem; background:rgba(10,10,26,0.88); backdrop-filter:blur(8px);">
+    <div style="width:100%; max-width:320px; text-align:center; padding:2rem 1.5rem; background:var(--bg-secondary); border:1px solid var(--border-active); border-radius:var(--radius-xl); box-shadow:var(--shadow-card);">
+      <div style="font-size:3rem; line-height:1;">👋</div>
+      <div id="welcomeHi" style="margin-top:0.9rem; font-size:1.3rem; font-weight:700; color:var(--text-primary);"></div>
+      <div style="margin:0.35rem 0 1.4rem; color:var(--text-secondary);">Nasılsın?</div>
+      <button class="tool-btn tool-btn-primary" id="welcomeBtn" style="width:100%;">😊 İyiyim</button>
+    </div>
+  </div>
+  <div id="serverChip" role="status" style="display:none; position:fixed; left:10px; bottom:10px; z-index:9001; padding:0.35rem 0.7rem; font-size:0.72rem; color:var(--text-primary); background:var(--bg-secondary); border:1px solid var(--border-color); border-radius:var(--radius-full); pointer-events:none;"></div>
+
   <!-- Version Label -->
   <div style="position: fixed; bottom: 10px; right: 10px; color: rgba(255,255,255,0.4); font-size: 11px; z-index: 9999; pointer-events: none; font-weight: 500; font-family: sans-serif;">
-    v3.2
+    v3.3
   </div>
 
   <!-- ─── Scripts (kütüphaneler araç kullanıldığında vendor/ klasöründen yüklenir) ─── -->
