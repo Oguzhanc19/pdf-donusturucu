@@ -655,7 +655,7 @@ function createFileUploadUI(container, { accept, multiple, icon, title, subtitle
 
 const VENDOR = 'vendor/';
 const LIBS = {
-  pdfjs: { src: 'pdf.min.js', ready: () => window.pdfjsLib, init: () => { pdfjsLib.GlobalWorkerOptions.workerSrc = VENDOR + 'pdf.worker.min.js'; } },
+  pdfjs: { src: 'pdf.min.js', ready: () => window.pdfjsLib, init: () => { pdfjsLib.GlobalWorkerOptions.workerSrc = VENDOR + 'pdf.worker.min.js' + ASSET_V; } },
   pdflib: { src: 'pdf-lib.min.js', ready: () => window.PDFLib },
   fontkit: { src: 'fontkit.min.js', ready: () => window.fontkit },
   mammoth: { src: 'mammoth.min.js', ready: () => window.mammoth },
@@ -671,6 +671,32 @@ const LIBS = {
 };
 const _libPromises = {};
 
+// Uygulama dosyasını indirir ve gerçekten o dosya olduğunu doğrular. Şirket ağları dosyayı
+// incelerken yerine bir HTML sayfası gönderebilir; inceleme bitene kadar tekrar denenir.
+const ASSET_V = '?v=2';
+async function fetchAsset(path) {
+  const end = Date.now() + 90000;
+  for (let n = 0; ; n++) {
+    let blocked = false;
+    try {
+      const r = await fetch(path + ASSET_V, n ? { cache: 'reload' } : {});
+      const html = /text\/html/i.test(r.headers.get('content-type') || '');
+      if (r.ok && !html) return r;
+      if (r.status === 404 && !html) throw Object.assign(new Error(path + ' bulunamadı.'), { fatal: true });
+      blocked = true;
+    } catch (e) {
+      if (e.fatal) throw e;
+    }
+    if (Date.now() > end || (!blocked && n >= 3)) {
+      throw new Error(blocked
+        ? 'Bulunduğunuz ağ, aracın gerekli dosyasını engelliyor ya da hâlâ inceliyor. Birkaç dakika sonra tekrar deneyin.'
+        : 'Gerekli dosya indirilemedi. İnternet bağlantınızı kontrol edip tekrar deneyin.');
+    }
+    if (blocked) updateProgress(null, 'Gerekli dosya bekleniyor...', 'Ağınız dosyayı inceliyor, bitince kendiliğinden devam edecek');
+    await new Promise(res => setTimeout(res, n < 3 ? 1500 : 4000));
+  }
+}
+
 function loadLib(name) {
   const lib = LIBS[name];
   if (!lib) return Promise.reject(new Error('Bilinmeyen kütüphane: ' + name));
@@ -678,13 +704,14 @@ function loadLib(name) {
   if (_libPromises[name]) return _libPromises[name];
   _libPromises[name] = (async () => {
     if (lib.deps) await loadLibs(lib.deps);
+    const url = URL.createObjectURL(await (await fetchAsset(VENDOR + lib.src)).blob());
     await new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      s.src = VENDOR + lib.src;
+      s.src = url;
       s.onload = resolve;
-      s.onerror = () => reject(new Error('Kütüphane yüklenemedi (' + lib.src + '). İnternet bağlantınızı kontrol edin.'));
+      s.onerror = () => reject(new Error('Kütüphane çalıştırılamadı: ' + lib.src));
       document.head.appendChild(s);
-    });
+    }).finally(() => URL.revokeObjectURL(url));
     if (!lib.ready()) throw new Error('Kütüphane başlatılamadı: ' + name);
     if (lib.init) lib.init();
   })();
@@ -859,10 +886,8 @@ function parsePageRange(text, maxPage) {
 const _fontCache = {};
 async function fetchFont(file) {
   if (!_fontCache[file]) {
-    _fontCache[file] = fetch(VENDOR + 'fonts/' + file).then(r => {
-      if (!r.ok) throw new Error('Yazı tipi yüklenemedi');
-      return r.arrayBuffer();
-    });
+    _fontCache[file] = fetchAsset(VENDOR + 'fonts/' + file).then(r => r.arrayBuffer());
+    _fontCache[file].catch(() => { delete _fontCache[file]; });
   }
   return _fontCache[file];
 }
@@ -878,6 +903,7 @@ async function embedUnicodeFont(doc, style = 'Regular') {
 // ═══════════════════════════════════════════════════════════
 
 function pdfToolShell(workspace, { inputs = '', info = '', button, btnId, btnClass = 'tool-btn-primary', extra = '' }) {
+  loadLib('pdflib').catch(() => {}); // siz dosya seçerken hazır olsun
   workspace.innerHTML = `<div id="fileUploadContainer"></div>
     ${inputs}
     ${info ? `<div class="info-card"><span class="info-icon">💡</span><p>${info}</p></div>` : ''}
