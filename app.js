@@ -16,6 +16,7 @@ const TOOLS = {
     color: 'pdf',
     tools: [
       { id: 'word-to-pdf', name: 'Word → PDF', icon: '📝', desc: 'Word dosyasını PDF\'e dönüştürür' },
+      { id: 'word-merge', name: 'Word Birleştirme', icon: '🗂️', desc: 'Word belgelerini tek dosyada toplar, toplu yazdırma için', quick: true },
       { id: 'img-to-pdf', name: 'PNG/JPG → PDF', icon: '🖼️', desc: 'Resimleri PDF\'e dönüştürür' },
       { id: 'pdf-merge', name: 'PDF Birleştirme', icon: '📎', desc: 'Birden fazla PDF\'i birleştirir' },
       { id: 'pdf-split', name: 'PDF Bölme', icon: '✂️', desc: 'PDF\'i sayfalara ayırır' },
@@ -379,6 +380,7 @@ function renderTool(toolId) {
     'word-to-pdf': renderFileConverter,
     'img-to-pdf': renderImgToPdf,
     'pdf-merge': renderPdfMerge,
+    'word-merge': renderWordMerge,
     'pdf-split': renderPdfSplit,
     'pdf-compress': renderPdfCompress,
     'pdf-encrypt': renderPdfEncrypt,
@@ -663,6 +665,8 @@ const LIBS = {
   mediabunny: { src: 'mediabunny.min.js', ready: () => window.Mediabunny },
   aac: { src: 'mediabunny-aac.min.js', ready: () => window.MediabunnyAacEncoder, deps: ['mediabunny'] },
   mp3: { src: 'mediabunny-mp3.min.js', ready: () => window.MediabunnyMp3Encoder, deps: ['mediabunny'] },
+  jszip: { src: 'jszip.min.js', ready: () => window.JSZip },
+  docxmerge: { src: '../docx-merge.js', ready: () => window.DocxMerge, deps: ['jszip'] },
   tesseract: { src: 'tesseract/tesseract.min.js', ready: () => window.Tesseract },
 };
 const _libPromises = {};
@@ -1177,6 +1181,55 @@ function renderImgToPdf(workspace) {
         if (bmp.close) bmp.close();
       }
       await savePdf(doc, files.length === 1 ? baseName(files[0].name) + '.pdf' : 'Resimler.pdf', `${files.length} resim → PDF`);
+    });
+  });
+}
+
+// ─── Word Birleştirme ───────────────────────────────────
+function renderWordMerge(workspace) {
+  pdfToolShell(workspace, {
+    btnId: 'wordMergeBtn', button: '🗂️ Word Dosyalarını Birleştir',
+    inputs: `<div class="tool-input-group" style="margin-top:1rem;">
+        <label class="tool-label">🔢 Sıralama</label>
+        <select class="tool-select" id="wordOrder">
+          <option value="name">Dosya adına göre (1, 2, 10…)</option>
+          <option value="picked">Seçtiğim sırayla</option>
+        </select>
+      </div>
+      <div class="tool-input-group">
+        <label class="tool-label">🖨️ Yazdırma Şekli</label>
+        <select class="tool-select" id="wordDuplex">
+          <option value="0">Tek taraflı (her belge yeni sayfada başlar)</option>
+          <option value="1">Arkalı önlü (her belge yeni kağıtta başlar)</option>
+        </select>
+      </div>
+      <ol id="wordOrderList" style="margin:0 0 1rem 1.4rem;font-size:0.8rem;color:var(--text-secondary);overflow-wrap:anywhere;"></ol>`,
+    info: 'Her belgenin yazı tipi, üst/alt bilgisi, tabloları, resimleri ve sayfa yönü korunur; sayfa numaraları her belgede 1\'den başlar. Dosyalar cihazınızdan çıkmaz.',
+  });
+  const uploader = createFileUploadUI($('fileUploadContainer'), {
+    accept: '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document', multiple: true, icon: '🗂️', title: 'Word Dosyalarını Seçin',
+    subtitle: 'Hepsini birden seçebilirsiniz', formats: ['DOCX'],
+    onFiles: () => sync(),
+  });
+  const ordered = () => {
+    const f = [...uploader.getFiles()];
+    return $('wordOrder').value === 'name' ? f.sort((a, b) => a.name.localeCompare(b.name, 'tr', { numeric: true, sensitivity: 'base' })) : f;
+  };
+  const sync = () => {
+    const f = ordered();
+    $('wordMergeBtn').disabled = f.length < 2;
+    $('wordOrderList').innerHTML = f.map(x => `<li>${escapeHtml(x.name)}</li>`).join('');
+  };
+  $('wordOrder').addEventListener('change', sync);
+  $('wordMergeBtn').addEventListener('click', () => {
+    const files = ordered(), duplex = $('wordDuplex').value === '1';
+    if (files.length < 2) return;
+    const old = files.filter(f => !/\.docx$/i.test(f.name));
+    if (old.length) return showToast(`⚠️ ${old[0].name} .docx değil. Word'de açıp "Farklı Kaydet → .docx" yapın.`, true);
+    runTask('Word dosyaları birleştiriliyor...', async () => {
+      await loadLib('docxmerge');
+      const blob = await DocxMerge.merge(files, { duplex, onProgress: (p, name) => updateProgress(5 + p * 90, `${files.length} belge birleştiriliyor`, name) });
+      showSuccessOverlay(blob, 'Birlestirilmis.docx', `${files.length} Word belgesi birleştirildi (${formatFileSize(blob.size)})`);
     });
   });
 }
